@@ -1,0 +1,3 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources xmlns:tools="http://schemas.android.com/tools"
+    tools:keep="@string/face_unlock_recognizing,@string/sunday,@string/monday,@string/tuesday,@string/wednesday,@string/thursday,@string/friday,@string/saturday,@drawable/avium_guo_*,@drawable/ic_notification_overlay,@drawable/clock_bigboom_*,@drawable/thin_baa_*,@drawable/moremorethin_*,@drawable/normaltime_*,@drawable/runrun_clock_*,@font/mingchao,@font/fly_flower_song" />

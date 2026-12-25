@@ -1,0 +1,9 @@
+-include ../../../frameworks/base/packages/SystemUI/proguard_common.flags
+
+-keep class org.avium.systemui.AviumSystemUIAppComponentFactory { *; }
+-keep class org.avium.systemui.AviumSystemUIInitializer { *; }
+-keep class org.avium.systemui.dagger.DaggerAviumGlobalRootComponent** { *; }
+-keep class org.avium.systemui.lockscreen.type.webview.LockscreenJsInterface { *; }
+-keepclassmembers class org.avium.systemui.lockscreen.type.webview.LockscreenJsInterface {
+    @android.webkit.JavascriptInterface <methods>;
+}

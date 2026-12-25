@@ -1,0 +1,114 @@
+// Copyright (C) 2026 The AviumUI Project
+// SPDX-License-Identifier: Apache-2.0
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+android_library {
+    name: "AviumSystemUI-res",
+    use_resource_processor: true,
+    manifest: "AndroidManifest-res.xml",
+    resource_dirs: [
+        "res",
+        "res-override",
+    ],
+    static_libs: [
+        "SystemUI-res",
+    ],
+}
+
+android_library {
+    name: "AviumSystemUI-core",
+    use_resource_processor: true,
+    srcs: [
+        "src/**/*.kt",
+        "src/**/*.java",
+    ],
+    resource_dirs: [],
+    manifest: "AndroidManifest.xml",
+    static_libs: [
+        "AviumSystemUI-res",
+        "SystemUI-application",
+        "SystemUI-core",
+        "SystemUI-res",
+        "SystemUIPluginLib",
+        "SystemUISharedLib",
+        "SystemUI-shared-utils",
+        "SystemUICustomizationLib",
+        "SystemUICommon",
+        "SystemUILogLib",
+        "SettingsLib",
+        "WindowManager-Shell",
+        "avium-popupview-shell",
+        "smart-sidebar-api",
+        "androidx.core_core-ktx",
+        "androidx.appcompat_appcompat",
+        "androidx.dynamicanimation_dynamicanimation",
+        "androidx-constraintlayout_constraintlayout",
+        "androidx.palette_palette",
+        "com.google.android.material_material",
+        "kotlinx_coroutines_android",
+        "kotlinx_coroutines",
+        "dagger2",
+        "jsr305",
+        "jsr330",
+        "PlatformComposeCore",
+        "androidx.compose.runtime_runtime",
+        "androidx.compose.material3_material3",
+        "androidx.compose.material_material-icons-extended",
+        "androidx.activity_activity-compose",
+        "androidx.compose.animation_animation-graphics",
+        "androidx.lifecycle_lifecycle-viewmodel-compose",
+        "androidx.lifecycle_lifecycle-runtime-ktx",
+    ],
+    libs: [
+        "keepanno-annotations",
+    ],
+    javacflags: [
+        "-Adagger.fastInit=enabled",
+        "-Adagger.explicitBindingConflictsWithInject=ERROR",
+        "-Adagger.strictMultibindingValidation=enabled",
+        "-Adagger.useBindingGraphFix=ENABLED",
+    ],
+    kotlincflags: [
+        "-Xjvm-default=all",
+        "-opt-in=kotlinx.coroutines.ExperimentalCoroutinesApi",
+        "-P plugin:androidx.compose.compiler.plugins.kotlin:sourceInformation=true",
+    ],
+    plugins: [
+        "dagger2-compiler",
+    ],
+}
+
+android_app {
+    name: "AviumSystemUI",
+    defaults: [
+        "platform_app_defaults",
+        "SystemUI_optimized_defaults",
+        "wmshell_defaults",
+    ],
+    static_libs: [
+        "AviumSystemUI-core",
+    ],
+    overrides: [
+        "SystemUI",
+    ],
+    resource_dirs: [],
+    use_resource_processor: true,
+
+    platform_apis: true,
+    system_ext_specific: true,
+    certificate: "platform",
+    privileged: true,
+
+    kotlincflags: ["-Xjvm-default=all"],
+
+    dxflags: ["--multi-dex"],
+    optimize: {
+        proguard_flags_files: ["proguard.flags"],
+    },
+    required: [
+        "privapp_whitelist_com.android.systemui",
+    ],
+}

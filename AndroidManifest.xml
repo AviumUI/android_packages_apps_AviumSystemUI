@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools"
+    package="com.android.systemui"
+    android:sharedUserId="android.uid.systemui"
+    coreApp="true">
+
+    <!-- AviumUI additional permissions -->
+    <uses-permission android:name="android.permission.SET_WALLPAPER_HINTS" />
+    <uses-permission android:name="android.permission.FORCE_STOP_PACKAGES" />
+    <uses-permission android:name="org.avium.smartsidebar.permission.CONTROL_SIDEBAR" />
+    <uses-permission android:name="android.permission.WRITE_APN_SETTINGS" />
+
+    <application
+        tools:replace="android:appComponentFactory"
+        android:appComponentFactory="org.avium.systemui.AviumSystemUIAppComponentFactory">
+
+        <!-- Started from UsbDeviceSettingsManager (config_usbFunctionActivity = com.android.systemui/.usb.UsbFunctionActivity) -->
+        <activity
+            android:name="org.avium.systemui.usb.UsbFunctionActivity"
+            android:exported="true"
+            android:permission="android.permission.MANAGE_USB"
+            android:theme="@style/Theme.SystemUI.Dialog.Alert"
+            android:finishOnCloseSystemDialogs="true"
+            android:excludeFromRecents="true" />
+
+        <activity-alias
+            android:name=".usb.UsbFunctionActivity"
+            android:targetActivity="org.avium.systemui.usb.UsbFunctionActivity"
+            android:exported="true"
+            android:permission="android.permission.MANAGE_USB" />
+    </application>
+</manifest>
