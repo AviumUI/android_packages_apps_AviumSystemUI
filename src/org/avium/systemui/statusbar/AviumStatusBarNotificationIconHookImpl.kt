@@ -17,14 +17,18 @@ import android.os.Handler
 import android.os.Looper
 import android.os.UserHandle
 import android.provider.Settings
+import android.util.LruCache
 import com.android.systemui.hooks.SysUIHooks
 import java.util.concurrent.CopyOnWriteArraySet
 import org.avium.systemui.res.R
 
 object AviumStatusBarNotificationIconHookImpl : SysUIHooks.StatusBarNotificationIconHook {
 
+    private const val ICON_CACHE_MAX_ENTRIES = 64
+
     private val lock = Any()
     private val listeners = CopyOnWriteArraySet<Runnable>()
+    private val iconCache = LruCache<String, Drawable.ConstantState>(ICON_CACHE_MAX_ENTRIES)
 
     @Volatile
     private var observerRegistered = false
@@ -69,6 +73,7 @@ object AviumStatusBarNotificationIconHookImpl : SysUIHooks.StatusBarNotification
             appCtx.registerReceiverAsUser(
                 object : BroadcastReceiver() {
                     override fun onReceive(ctx: Context?, intent: Intent?) {
+                        iconCache.evictAll()
                         refreshSettings(appCtx)
                         for (listener in listeners) {
                             listener.run()
@@ -77,6 +82,24 @@ object AviumStatusBarNotificationIconHookImpl : SysUIHooks.StatusBarNotification
                 },
                 UserHandle.ALL,
                 IntentFilter(Intent.ACTION_USER_SWITCHED),
+                null,
+                mainHandler,
+                Context.RECEIVER_EXPORTED,
+            )
+            val packageFilter = IntentFilter().apply {
+                addAction(Intent.ACTION_PACKAGE_CHANGED)
+                addAction(Intent.ACTION_PACKAGE_REMOVED)
+                addAction(Intent.ACTION_PACKAGE_REPLACED)
+                addDataScheme("package")
+            }
+            appCtx.registerReceiverAsUser(
+                object : BroadcastReceiver() {
+                    override fun onReceive(ctx: Context?, intent: Intent?) {
+                        iconCache.evictAll()
+                    }
+                },
+                UserHandle.ALL,
+                packageFilter,
                 null,
                 mainHandler,
                 Context.RECEIVER_EXPORTED,
@@ -117,8 +140,15 @@ object AviumStatusBarNotificationIconHookImpl : SysUIHooks.StatusBarNotification
         if (pkg.contains("systemui")) {
             return null
         }
+        ensureObserver(context)
+        val cacheKey = "${context.resources.configuration.densityDpi}:$pkg"
+        iconCache.get(cacheKey)?.let { cachedState ->
+            return cachedState.newDrawable(context.resources)
+        }
         return try {
-            context.packageManager.getApplicationIcon(pkg)
+            val icon = context.packageManager.getApplicationIcon(pkg)
+            icon.constantState?.let { iconCache.put(cacheKey, it) }
+            icon
         } catch (_: PackageManager.NameNotFoundException) {
             null
         }

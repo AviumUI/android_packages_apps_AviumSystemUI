@@ -60,6 +60,8 @@ constructor(
 
     private var timeoutJob: Job? = null
     private var currentUpdateKey: String? = null
+    private var hasActiveNotification: Boolean = false
+    private var activeNotificationKey: String? = null
 
     private val notificationManager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
 
@@ -78,6 +80,17 @@ constructor(
         val chipType = AviumChipType.fromTypeCode(typeCode)
         if (chipType == AviumChipType.UNKNOWN) {
             return
+        }
+
+        val previousUpdateKey = currentUpdateKey
+        if (previousUpdateKey != updateKey &&
+            (previousUpdateKey != null || _chip.value is OngoingActivityChipModel.Active)
+        ) {
+            if (hasActiveNotification) {
+                cancelNotification(activeNotificationKey)
+            }
+            storedTypeCodeMap.remove(previousUpdateKey)
+            storedTextMap.remove(previousUpdateKey)
         }
 
         currentUpdateKey = updateKey
@@ -111,6 +124,8 @@ constructor(
 
         if (typeCode != 1 && text != null) {
             showNotification(text, updateKey)
+        } else if (hasActiveNotification && activeNotificationKey == updateKey) {
+            cancelNotification(updateKey)
         }
     }
 
@@ -191,11 +206,30 @@ constructor(
             .build()
 
         notificationManager.notify(notificationId, notification)
+        hasActiveNotification = true
+        activeNotificationKey = updateKey
     }
 
     private fun cancelNotification(updateKey: String?) {
+        if (hasActiveNotification && activeNotificationKey == updateKey) {
+            hasActiveNotification = false
+            activeNotificationKey = null
+        }
         val notificationId = getNotificationId(updateKey)
         notificationManager.cancel(notificationId)
+        val intent = Intent(AviumChipBroadcastReceiver.ACTION_SHOW_CHIP)
+        PendingIntent.getBroadcast(
+            context,
+            notificationId,
+            intent,
+            PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+        )?.cancel()
+        PendingIntent.getBroadcast(
+            context,
+            notificationId + 1000,
+            intent,
+            PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+        )?.cancel()
     }
 
     private fun createNotificationChannel() {

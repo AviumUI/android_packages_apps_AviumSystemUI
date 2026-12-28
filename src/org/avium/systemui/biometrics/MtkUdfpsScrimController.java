@@ -19,26 +19,22 @@ package org.avium.systemui.biometrics;
 import android.content.Context;
 import android.provider.Settings;
 import android.util.Log;
-import android.view.View;
-import android.view.WindowManager;
 
 /**
  * Controller for managing the UDFPS HBM (High Brightness Mode) Scrim on MediaTek devices lacking
  * LHBM support.
  */
 public class MtkUdfpsScrimController {
-    private static MtkUdfpsScrimController mInstance;
-
-    public View mScrimView;
-    public WindowManager mWindowManager;
+    private static volatile MtkUdfpsScrimController mInstance;
 
     private final Context mContext;
 
     public MtkUdfpsScrimController(Context context) {
-        mContext = context;
+        Context appContext = context != null ? context.getApplicationContext() : null;
+        mContext = appContext != null ? appContext : context;
     }
 
-    public static MtkUdfpsScrimController getInstance(Context context) {
+    public static synchronized MtkUdfpsScrimController getInstance(Context context) {
         if (mInstance == null) {
             mInstance = new MtkUdfpsScrimController(context);
         }

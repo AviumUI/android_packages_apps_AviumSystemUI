@@ -12,6 +12,20 @@ import javax.inject.Inject
 
 @SysUISingleton
 class AviumScrimPolicyHookImpl @Inject constructor() : ScrimPolicyHook {
-    override fun shouldDisableKeyguardBehindDim(): Boolean =
-        SystemProperties.getBoolean("persist.avium.lockscreendim", false)
+    @Volatile
+    private var disableKeyguardBehindDim: Boolean =
+        SystemProperties.getBoolean(PROP_LOCKSCREEN_DIM, false)
+
+    init {
+        SystemProperties.addChangeCallback {
+            disableKeyguardBehindDim =
+                SystemProperties.getBoolean(PROP_LOCKSCREEN_DIM, false)
+        }
+    }
+
+    override fun shouldDisableKeyguardBehindDim(): Boolean = disableKeyguardBehindDim
+
+    companion object {
+        private const val PROP_LOCKSCREEN_DIM = "persist.avium.lockscreendim"
+    }
 }

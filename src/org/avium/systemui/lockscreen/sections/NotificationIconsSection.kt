@@ -122,6 +122,8 @@ constructor(
     private var iconsContainer: LinearLayout? = null
     private var blurDrawable: BackgroundBlurDrawable? = null
     private var panelBlurDrawable: BackgroundBlurDrawable? = null
+    private var blurPreDrawHost: View? = null
+    private var blurPreDrawRegistered = false
     private val blurPreDrawListener =
         ViewTreeObserver.OnPreDrawListener {
             updateBlurSurfaces()
@@ -221,6 +223,7 @@ constructor(
                 }
                 updateCustomContainerMode()
                 refreshIcons()
+                updateBlurSurfaces()
             }
         }
 
@@ -274,7 +277,7 @@ constructor(
         removeViews(parent)
         if (!CustomLockscreenSettings.isEnabled()) return
 
-        parent.viewTreeObserver.addOnPreDrawListener(blurPreDrawListener)
+        blurPreDrawHost = parent
         drawerBackdrop =
             View(context)
                 .apply {
@@ -316,7 +319,7 @@ constructor(
         velocityTrackerCleanups.forEach { it() }
         velocityTrackerCleanups.clear()
         setCustomContainerMode(false)
-        parent.viewTreeObserver.removeOnPreDrawListener(blurPreDrawListener)
+        detachBlurPreDrawListener(parent)
         blurDrawable?.setBlurRadius(0)
         panelBlurDrawable?.setBlurRadius(0)
         panelBlurDrawable = null
@@ -707,6 +710,7 @@ constructor(
                                 blur.setBlurRadius(0)
                                 panelBlurDrawable?.setBlurRadius(0)
                                 panelBlurDrawable = blur
+                                syncBlurPreDrawListener()
                                 blur.setColor(android.graphics.Color.TRANSPARENT)
                                 view.background =
                                     object :
@@ -734,6 +738,7 @@ constructor(
                         override fun onViewDetachedFromWindow(view: View) {
                             panelBlurDrawable?.setBlurRadius(0)
                             panelBlurDrawable = null
+                            syncBlurPreDrawListener()
                         }
                     }
                 )
@@ -1235,6 +1240,7 @@ constructor(
                     Configuration.UI_MODE_NIGHT_YES
             drawable.setColor(android.graphics.Color.TRANSPARENT)
             blurDrawable = drawable
+            syncBlurPreDrawListener()
             view.background =
                 LayerDrawable(
                     arrayOf(
@@ -1248,6 +1254,43 @@ constructor(
         } catch (e: RuntimeException) {
             Log.w(TAG, "Background blur is unavailable", e)
         }
+    }
+
+    private fun syncBlurPreDrawListener() {
+        val host = blurPreDrawHost
+        val shouldListen =
+            host != null &&
+                customContainerMode &&
+                !statusBarStateController.isDozing &&
+                !batteryController.isPowerSave &&
+                (blurDrawable != null || panelBlurDrawable != null)
+        if (shouldListen == blurPreDrawRegistered) return
+        if (shouldListen) {
+            val vto = host!!.viewTreeObserver
+            if (vto.isAlive) {
+                vto.addOnPreDrawListener(blurPreDrawListener)
+                blurPreDrawRegistered = true
+            }
+        } else {
+            val vto = host?.viewTreeObserver
+            if (vto != null && vto.isAlive) {
+                vto.removeOnPreDrawListener(blurPreDrawListener)
+            }
+            blurPreDrawRegistered = false
+        }
+    }
+
+    private fun detachBlurPreDrawListener(parent: View) {
+        val parentVto = parent.viewTreeObserver
+        if (parentVto.isAlive) {
+            parentVto.removeOnPreDrawListener(blurPreDrawListener)
+        }
+        val hostVto = blurPreDrawHost?.viewTreeObserver
+        if (hostVto != null && hostVto !== parentVto && hostVto.isAlive) {
+            hostVto.removeOnPreDrawListener(blurPreDrawListener)
+        }
+        blurPreDrawRegistered = false
+        blurPreDrawHost = null
     }
 
     /** Background blur regions do not inherit RenderNode alpha or ancestor visibility. */
@@ -1269,6 +1312,7 @@ constructor(
             active && (drawerTransition.isRunning || drawerProgress > 0f) && shadeProgress == 0f,
             24f,
         )
+        syncBlurPreDrawListener()
     }
 
     private fun updateBlurSurface(
@@ -1298,21 +1342,28 @@ constructor(
         }
         // Explicitly remove inactive regions from the aggregator. Relying on the
         // RenderNode's positionLost callback leaves stale blur during keyguard fades.
+        val wasVisible = drawable.isVisible
         val visible = alpha > 0f
         drawable.setVisible(visible, false)
         drawable.setAlpha((255f * alpha.coerceIn(0f, 1f)).toInt())
         if (visible && view != null) {
             // View clipping does not constrain SurfaceFlinger's blur region. Give
-            // the drawable the actual revealed bounds on every frame, including
-            // reverse drags and layout changes, so blur never precedes the panel.
-            // Set bounds after visibility/alpha to rebuild the drawable cutout path.
+            // the drawable the actual revealed bounds when visibility or bounds change.
             val clip = view.clipBounds
-            drawable.setBounds(
-                clip?.left ?: 0,
-                clip?.top ?: 0,
-                clip?.right ?: view.width,
-                clip?.bottom ?: view.height,
-            )
+            val left = clip?.left ?: 0
+            val top = clip?.top ?: 0
+            val right = clip?.right ?: view.width
+            val bottom = clip?.bottom ?: view.height
+            val bounds = drawable.bounds
+            if (
+                !wasVisible ||
+                    bounds.left != left ||
+                    bounds.top != top ||
+                    bounds.right != right ||
+                    bounds.bottom != bottom
+            ) {
+                drawable.setBounds(left, top, right, bottom)
+            }
         }
         drawable.setBlurRadius(
             if (alpha > 0f) (radiusDp * context.resources.displayMetrics.density).toInt() else 0
