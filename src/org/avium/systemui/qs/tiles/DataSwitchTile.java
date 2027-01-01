@@ -54,7 +54,6 @@ import com.android.systemui.qs.tileimpl.QSTileImpl.ResourceIcon;
 import org.avium.systemui.res.R;
 
 import java.util.List;
-import java.util.concurrent.Executor;
 
 import javax.inject.Inject;
 
@@ -62,7 +61,7 @@ public class DataSwitchTile extends QSTileImpl<BooleanState> {
 
     public static final String TILE_SPEC = "dataswitch";
 
-    private volatile boolean mCanSwitch = true;
+    private boolean mCanSwitch = true;
     private boolean mRegistered = false;
     private int mSimCount = 0;
     BroadcastReceiver mSimReceiver = new BroadcastReceiver() {
@@ -77,11 +76,10 @@ public class DataSwitchTile extends QSTileImpl<BooleanState> {
     private final PanelInteractor mPanelInteractor;
 
     class MyCallStateListener extends PhoneStateListener {
-        MyCallStateListener(Executor executor) {
-            super(executor);
+        MyCallStateListener(Looper looper) {
+            super(looper);
         }
 
-        @Override
         public void onCallStateChanged(int state, String arg1) {
             mCanSwitch = mTelephonyManager.getCallState() == 0;
             refreshState();
@@ -105,7 +103,7 @@ public class DataSwitchTile extends QSTileImpl<BooleanState> {
                 statusBarStateController, activityStarter, qsLogger);
         mSubscriptionManager = SubscriptionManager.from(host.getContext());
         mTelephonyManager = TelephonyManager.from(host.getContext());
-        mPhoneStateListener = new MyCallStateListener(mHandler::post);
+        mPhoneStateListener = new MyCallStateListener(backgroundLooper);
         mPanelInteractor = panelInteractor;
     }
 
@@ -127,7 +125,7 @@ public class DataSwitchTile extends QSTileImpl<BooleanState> {
             if (!mRegistered) {
                 IntentFilter filter = new IntentFilter();
                 filter.addAction(TelephonyIntents.ACTION_SIM_STATE_CHANGED);
-                mContext.registerReceiver(mSimReceiver, filter, Context.RECEIVER_EXPORTED);
+                mContext.registerReceiver(mSimReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
                 mTelephonyManager.listen(mPhoneStateListener, PhoneStateListener.LISTEN_CALL_STATE);
                 mRegistered = true;
             }
@@ -187,21 +185,14 @@ public class DataSwitchTile extends QSTileImpl<BooleanState> {
 
     @Override
     protected void handleUpdateState(BooleanState state, Object arg) {
-        int defaultPhoneId;
+        boolean activeSIMZero;
         if (arg == null) {
-            defaultPhoneId = mSubscriptionManager.getPhoneId(
-                    mSubscriptionManager.getDefaultDataSubscriptionId());
+            int defaultPhoneId = mSubscriptionManager.getPhoneId(
+                        mSubscriptionManager.getDefaultDataSubscriptionId());
             Log.d(TAG, "default data phone id=" + defaultPhoneId);
+            activeSIMZero = defaultPhoneId == 0;
         } else {
-            defaultPhoneId = ((Boolean) arg) ? 0 : 1;
-        }
-        final int dataSwitchIcon;
-        if (defaultPhoneId == 0) {
-            dataSwitchIcon = R.drawable.ic_qs_data_switch_1;
-        } else if (defaultPhoneId == 1) {
-            dataSwitchIcon = R.drawable.ic_qs_data_switch_2;
-        } else {
-            dataSwitchIcon = R.drawable.ic_qs_data_switch_0;
+            activeSIMZero = (Boolean) arg;
         }
         updateSimCount();
         switch (mSimCount) {
@@ -212,13 +203,17 @@ public class DataSwitchTile extends QSTileImpl<BooleanState> {
                 state.state = 0;
                 break;
             case 1:
-                state.icon = ResourceIcon.get(dataSwitchIcon);
+                state.icon = ResourceIcon.get(activeSIMZero
+                        ? R.drawable.ic_qs_data_switch_1
+                        : R.drawable.ic_qs_data_switch_2);
                 state.value = false;
                 state.secondaryLabel = mContext.getString(com.android.systemui.res.R.string.tile_unavailable);
                 state.state = 0;
                 break;
             case 2:
-                state.icon = ResourceIcon.get(dataSwitchIcon);
+                state.icon = ResourceIcon.get(activeSIMZero
+                        ? R.drawable.ic_qs_data_switch_1
+                        : R.drawable.ic_qs_data_switch_2);
                 state.value = true;
                 state.secondaryLabel = getActiveSlotName();
                 if (!mCanSwitch) {
@@ -270,8 +265,7 @@ public class DataSwitchTile extends QSTileImpl<BooleanState> {
         if (subInfoList != null) {
             for (SubscriptionInfo subInfo : subInfoList) {
                 if (subInfo.getSubscriptionId() == defaultDataSubId) {
-                    CharSequence displayName = subInfo.getDisplayName();
-                    return displayName != null ? displayName.toString() : "";
+                    return subInfo.getDisplayName().toString();
                 }
             }
         }

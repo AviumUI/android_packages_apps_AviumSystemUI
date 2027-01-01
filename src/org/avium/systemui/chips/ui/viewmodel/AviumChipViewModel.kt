@@ -60,13 +60,14 @@ constructor(
 
     private var timeoutJob: Job? = null
     private var currentUpdateKey: String? = null
+    private var hasActiveNotification: Boolean = false
+    private var activeNotificationKey: String? = null
 
     private val notificationManager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
 
     companion object {
         private const val NOTIFICATION_CHANNEL_ID = "avium_chip_channel"
         private const val NOTIFICATION_ID_BASE = 10000
-        private const val MAX_STORED_ENTRIES = 64
     }
 
     fun showChip(
@@ -78,6 +79,17 @@ constructor(
         val chipType = AviumChipType.fromTypeCode(typeCode)
         if (chipType == AviumChipType.UNKNOWN) {
             return
+        }
+
+        val previousKey = currentUpdateKey
+        if (previousKey != updateKey &&
+            (previousKey != null || _chip.value is OngoingActivityChipModel.Active)
+        ) {
+            if (hasActiveNotification) {
+                cancelNotification(activeNotificationKey)
+            }
+            storedTypeCodeMap.remove(previousKey)
+            storedTextMap.remove(previousKey)
         }
 
         currentUpdateKey = updateKey
@@ -101,7 +113,6 @@ constructor(
             icon = icon,
             content = content,
             colors = ColorsModel.SystemThemed,
-            onClickListenerLegacy = null,
             clickBehavior = OngoingActivityChipModel.ClickBehavior.None,
             isHidden = false,
             shouldAnimate = true,
@@ -111,6 +122,8 @@ constructor(
 
         if (typeCode != 1 && text != null) {
             showNotification(text, updateKey)
+        } else if (hasActiveNotification && activeNotificationKey == updateKey) {
+            cancelNotification(updateKey)
         }
     }
 
@@ -153,15 +166,15 @@ constructor(
             return
         }
 
-        val keyToRemove = updateKey ?: currentUpdateKey
+        val effectiveKey = updateKey ?: currentUpdateKey
         timeoutJob?.cancel()
         timeoutJob = null
         currentUpdateKey = null
-        storedTypeCodeMap.remove(keyToRemove)
-        storedTextMap.remove(keyToRemove)
         _chip.value = OngoingActivityChipModel.Inactive(shouldAnimate = true)
 
-        cancelNotification(keyToRemove)
+        cancelNotification(effectiveKey)
+        storedTypeCodeMap.remove(effectiveKey)
+        storedTextMap.remove(effectiveKey)
     }
 
     private fun startTimeout(timeoutMs: Long) {
@@ -191,11 +204,32 @@ constructor(
             .build()
 
         notificationManager.notify(notificationId, notification)
+        hasActiveNotification = true
+        activeNotificationKey = updateKey
     }
 
     private fun cancelNotification(updateKey: String?) {
+        if (hasActiveNotification && activeNotificationKey == updateKey) {
+            hasActiveNotification = false
+            activeNotificationKey = null
+        }
         val notificationId = getNotificationId(updateKey)
         notificationManager.cancel(notificationId)
+        val intent = Intent(AviumChipBroadcastReceiver.ACTION_SHOW_CHIP).apply {
+            setPackage(context.packageName)
+        }
+        PendingIntent.getBroadcast(
+            context,
+            notificationId,
+            intent,
+            PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+        )?.cancel()
+        PendingIntent.getBroadcast(
+            context,
+            notificationId + 1000,
+            intent,
+            PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+        )?.cancel()
     }
 
     private fun createNotificationChannel() {
@@ -214,6 +248,7 @@ constructor(
 
     private fun createDismissIntent(updateKey: String?): PendingIntent {
         val intent = Intent(AviumChipBroadcastReceiver.ACTION_SHOW_CHIP).apply {
+            setPackage(context.packageName)
             putExtra(AviumChipBroadcastReceiver.EXTRA_ACTION, AviumChipBroadcastReceiver.ACTION_CANCEL)
             putExtra(AviumChipBroadcastReceiver.EXTRA_UPDATE_KEY, updateKey)
         }
@@ -228,6 +263,7 @@ constructor(
 
     private fun createDeleteIntent(updateKey: String?): PendingIntent {
         val intent = Intent(AviumChipBroadcastReceiver.ACTION_SHOW_CHIP).apply {
+            setPackage(context.packageName)
             putExtra(AviumChipBroadcastReceiver.EXTRA_ACTION, AviumChipBroadcastReceiver.ACTION_SHOW)
             putExtra(AviumChipBroadcastReceiver.EXTRA_TYPE, currentUpdateKey?.let { getStoredTypeCode(it) } ?: 2)
             putExtra(AviumChipBroadcastReceiver.EXTRA_TEXT, getStoredText(updateKey))
@@ -243,26 +279,14 @@ constructor(
     }
 
     private fun getNotificationId(updateKey: String?): Int {
-        val positiveHash = (updateKey?.hashCode() ?: 0) and 0x7fffffff
-        return NOTIFICATION_ID_BASE + (positiveHash % (Int.MAX_VALUE - NOTIFICATION_ID_BASE - 1000))
+        return NOTIFICATION_ID_BASE + ((updateKey?.hashCode() ?: 0) and 0x7fffffff)
     }
 
-    private val storedTypeCodeMap = LinkedHashMap<String?, Int>()
-    private val storedTextMap = LinkedHashMap<String?, String>()
-
-    private fun <V> putBounded(map: MutableMap<String?, V>, key: String?, value: V) {
-        if (!map.containsKey(key) && map.size >= MAX_STORED_ENTRIES) {
-            val iterator = map.entries.iterator()
-            if (iterator.hasNext()) {
-                iterator.next()
-                iterator.remove()
-            }
-        }
-        map[key] = value
-    }
+    private var storedTypeCodeMap = mutableMapOf<String?, Int>()
+    private var storedTextMap = mutableMapOf<String?, String>()
 
     private fun storeTypeCode(updateKey: String?, typeCode: Int) {
-        putBounded(storedTypeCodeMap, updateKey, typeCode)
+        storedTypeCodeMap[updateKey] = typeCode
     }
 
     private fun getStoredTypeCode(updateKey: String?): Int? {
@@ -270,7 +294,7 @@ constructor(
     }
 
     private fun storeText(updateKey: String?, text: String) {
-        putBounded(storedTextMap, updateKey, text)
+        storedTextMap[updateKey] = text
     }
 
     private fun getStoredText(updateKey: String?): String? {

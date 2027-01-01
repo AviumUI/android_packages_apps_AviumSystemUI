@@ -7,6 +7,7 @@ package org.avium.systemui.hooks
 
 import com.android.systemui.hooks.SysUIHooks
 import org.avium.systemui.depthwallpaper.AviumWallpaperZoomHookImpl
+import org.avium.systemui.island.AviumIslandClearanceHookImpl
 import org.avium.systemui.mistouch.AviumMistouchHookImpl
 
 /**
@@ -17,5 +18,6 @@ object AviumSysUIHooksBootstrap {
     fun install() {
         SysUIHooks.wallpaperZoom = AviumWallpaperZoomHookImpl
         SysUIHooks.mistouch = AviumMistouchHookImpl
+        SysUIHooks.islandClearance = AviumIslandClearanceHookImpl
     }
 }

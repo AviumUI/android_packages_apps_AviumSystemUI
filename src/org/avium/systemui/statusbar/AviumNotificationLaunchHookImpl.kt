@@ -6,67 +6,45 @@
 package org.avium.systemui.statusbar
 
 import android.app.ActivityOptions
-import android.app.PendingIntent
 import android.app.WindowConfiguration
 import android.content.Context
-import android.content.Intent
 import android.os.Handler
-import android.os.SystemProperties
 import com.android.systemui.dagger.SysUISingleton
 import com.android.systemui.dagger.qualifiers.Main
 import com.android.systemui.hooks.NotificationLaunchHook
 import com.android.systemui.settings.UserTracker
-import com.android.systemui.wmshell.BubblesManager
-import java.util.Optional
 import javax.inject.Inject
 import org.avium.systemui.popupview.PopUpViewController
 
+/**
+ * Bridges notification launch customization into [PopUpViewController] so
+ * StatusBarNotificationActivityStarter in SystemUI-core stays free of avium-popupview-shell deps.
+ */
 @SysUISingleton
-class AviumNotificationLaunchHookImpl @Inject constructor(
+class AviumNotificationLaunchHookImpl
+@Inject
+constructor(
     private val context: Context,
     @Main private val mainHandler: Handler,
     userTracker: UserTracker,
-    private val bubblesManagerOptional: Optional<BubblesManager>,
 ) : NotificationLaunchHook {
 
-    private val popUpViewController = PopUpViewController(
-        context,
-        mainHandler,
-        userTracker.userId,
-    )
+    private val popUpViewController =
+        PopUpViewController(
+            context,
+            mainHandler,
+            userTracker.userId,
+        )
 
-    private val userChangedCallback = object : UserTracker.Callback {
-        override fun onUserChanged(newUser: Int, userContext: Context) {
-            popUpViewController.onUserChanged(newUser)
+    private val userChangedCallback =
+        object : UserTracker.Callback {
+            override fun onUserChanged(newUser: Int, userContext: Context) {
+                popUpViewController.onUserChanged(newUser)
+            }
         }
-    }
 
     init {
         userTracker.addCallback(userChangedCallback, mainHandler::post)
-    }
-
-    override fun maybeHandleAsBubble(
-        packageName: String,
-        intent: PendingIntent,
-        fillInIntent: Intent?,
-        keyguardShowing: Boolean,
-        collapseShade: Runnable,
-    ): Boolean {
-        popUpViewController.onConfigChanged(context.resources.configuration)
-        val usePopup =
-            !keyguardShowing && popUpViewController.shouldJumpNotificationWithPopUp(packageName)
-        // TaskView cannot forward a remote-input draft; retain the normal send path for it.
-        if (
-            usePopup &&
-                fillInIntent == null &&
-                "bubble" == SystemProperties.get("persist.avium.popup_view", "bubble") &&
-                bubblesManagerOptional.isPresent
-        ) {
-            bubblesManagerOptional.get().showNotificationAppBubble(intent)
-            collapseShade.run()
-            return true
-        }
-        return false
     }
 
     override fun customizeActivityOptions(
@@ -75,9 +53,9 @@ class AviumNotificationLaunchHookImpl @Inject constructor(
         keyguardShowing: Boolean,
     ): Boolean {
         popUpViewController.onConfigChanged(context.resources.configuration)
-        val usePopup =
+        val useMiniWindow =
             !keyguardShowing && popUpViewController.shouldJumpNotificationWithPopUp(packageName)
-        if (!usePopup) {
+        if (!useMiniWindow) {
             return false
         }
         options.setRemoteTransition(null)

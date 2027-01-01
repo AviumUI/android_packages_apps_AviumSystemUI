@@ -40,15 +40,17 @@ class AviumChipController @Inject constructor(
         if (isRegistered) return
 
         val filter = IntentFilter(AviumChipBroadcastReceiver.ACTION_SHOW_CHIP)
-        // Guard chip broadcasts with signature|privileged MEDIA_CONTENT_CONTROL, held by
-        // AviumLyricBarCore, AviumUseful (android.uid.system), and SystemUI itself.
         context.registerReceiver(
             receiver,
             filter,
-            android.Manifest.permission.MEDIA_CONTENT_CONTROL,
+            PERMISSION_SEND_AVIUM_CHIP,
             null,
             Context.RECEIVER_EXPORTED,
         )
         isRegistered = true
+    }
+
+    companion object {
+        const val PERMISSION_SEND_AVIUM_CHIP = "org.avium.permission.SEND_AVIUM_CHIP"
     }
 }
