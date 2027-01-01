@@ -90,7 +90,7 @@ public class CustomLockScreenClockFactory {
                 return new GuoguoClockController7();
 
             case 18:
-                return new MediaBlurClockController(statusBarStateController);
+                return new MediaBlurClockController();
             case 19:
                 return new WebViewLockscreenController(statusBarStateController);
             default:

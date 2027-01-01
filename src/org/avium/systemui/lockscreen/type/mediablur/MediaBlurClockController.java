@@ -37,9 +37,6 @@ import androidx.constraintlayout.widget.ConstraintLayout;
 import androidx.constraintlayout.widget.ConstraintSet;
 import androidx.core.content.ContextCompat;
 
-import com.android.systemui.plugins.statusbar.StatusBarStateController;
-import com.android.systemui.statusbar.StatusBarState;
-
 import org.avium.systemui.res.R;
 
 import org.avium.systemui.lockscreen.util.BaseLockscreenController;
@@ -52,13 +49,10 @@ import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
-public class MediaBlurClockController extends BaseLockscreenController
-        implements MusicController.MusicStateListener,
-                MediaSessionManager.OnActiveSessionsChangedListener,
-                StatusBarStateController.StateListener {
+public class MediaBlurClockController extends BaseLockscreenController implements MusicController.MusicStateListener, MediaSessionManager.OnActiveSessionsChangedListener {
 
     private static final String TAG = "MediaBlurClockCtrl";
-    private static final boolean DEBUG_MODE = false;
+    private static final boolean DEBUG_MODE = true;
 
     private static final String PREFS_NAME = "MediaBlurClockPrefs";
     private static final String KEY_BLURRED_WALLPAPER_ID = "blurred_wallpaper_id";
@@ -80,20 +74,8 @@ public class MediaBlurClockController extends BaseLockscreenController
     private MusicController mMusicController;
     private MediaSessionManager mMediaSessionManager;
 
-    private final StatusBarStateController mStatusBarStateController;
     private WallpaperManager mWallpaperManager;
     private final ExecutorService mExecutor = Executors.newSingleThreadExecutor();
-    private volatile boolean mCleanedUp = false;
-    private boolean mIsDozing = false;
-    private boolean mIsOnKeyguard = true;
-
-    public MediaBlurClockController() {
-        this(null);
-    }
-
-    public MediaBlurClockController(StatusBarStateController statusBarStateController) {
-        mStatusBarStateController = statusBarStateController;
-    }
 
     private final int[] mMediaIconResources = new int[] {
             R.drawable.avium_ic_media_previous,
@@ -103,15 +85,9 @@ public class MediaBlurClockController extends BaseLockscreenController
 
     @Override
     public View getView(Context context) {
-        mCleanedUp = false;
         mContext = context;
         mWallpaperManager = WallpaperManager.getInstance(context);
         mMediaSessionManager = (MediaSessionManager) context.getSystemService(Context.MEDIA_SESSION_SERVICE);
-        if (mStatusBarStateController != null) {
-            mIsDozing = mStatusBarStateController.isDozing();
-            mIsOnKeyguard = mStatusBarStateController.getState() == StatusBarState.KEYGUARD;
-            mStatusBarStateController.addCallback(this);
-        }
         createViews();
         setupLayout();
         if (!DEBUG_MODE) {
@@ -124,68 +100,38 @@ public class MediaBlurClockController extends BaseLockscreenController
         return mContainer;
     }
 
-    private boolean isPollingActive() {
-        return !mCleanedUp && !mIsDozing && mIsOnKeyguard;
-    }
-
-    private void updatePollingState() {
-        if (mMusicController != null) {
-            mMusicController.setActive(isPollingActive());
-        }
-    }
-
-    @Override
-    public void onDozingChanged(boolean isDozing) {
-        mIsDozing = isDozing;
-        updatePollingState();
-    }
-
-    @Override
-    public void onStateChanged(int newState) {
-        mIsOnKeyguard = (newState == StatusBarState.KEYGUARD);
-        updatePollingState();
-    }
-
     private void applyBlurredWallpaperIfNeeded() {
-        final Context ctx = mContext;
-        final WallpaperManager wm = mWallpaperManager;
-        if (mCleanedUp || ctx == null || wm == null || mExecutor.isShutdown()) {
+        final Context context = mContext;
+        final WallpaperManager wallpaperManager = mWallpaperManager;
+        if (context == null || wallpaperManager == null || mExecutor.isShutdown()) {
             return;
         }
+        final Context appContext = context.getApplicationContext();
         mExecutor.execute(() -> {
-            if (mCleanedUp) {
-                return;
-            }
-            SharedPreferences prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+            SharedPreferences prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
             int lastBlurredId = prefs.getInt(KEY_BLURRED_WALLPAPER_ID, -1);
-            int currentWallpaperId = wm.getWallpaperId(WallpaperManager.FLAG_LOCK);
+            int currentWallpaperId = wallpaperManager.getWallpaperId(WallpaperManager.FLAG_LOCK);
 
             if (currentWallpaperId > 0 && currentWallpaperId == lastBlurredId) {
                 return;
             }
 
-            Bitmap originalWallpaper = BlurUtils.getLockscreenWallpaper(ctx);
+            Bitmap originalWallpaper = BlurUtils.getLockscreenWallpaper(appContext);
             if (originalWallpaper == null) {
                 return;
             }
-            if (mCleanedUp) {
-                originalWallpaper.recycle();
-                return;
-            }
 
-            Bitmap blurredWallpaper = BlurUtils.blur(ctx, originalWallpaper, 25f);
-            originalWallpaper.recycle();
+            // Do not recycle originalWallpaper because BlurUtils.getLockscreenWallpaper() may
+            // return WallpaperManager's shared cached Bitmap from its fallback path.
+            Bitmap blurredWallpaper = BlurUtils.blur(appContext, originalWallpaper, 25f);
             if (blurredWallpaper == null) {
                 return;
             }
 
             try {
-                if (mCleanedUp) {
-                    return;
-                }
-                wm.setBitmap(blurredWallpaper, null, true, WallpaperManager.FLAG_LOCK);
+                wallpaperManager.setBitmap(blurredWallpaper, null, true, WallpaperManager.FLAG_LOCK);
 
-                int newBlurredId = wm.getWallpaperId(WallpaperManager.FLAG_LOCK);
+                int newBlurredId = wallpaperManager.getWallpaperId(WallpaperManager.FLAG_LOCK);
                 prefs.edit().putInt(KEY_BLURRED_WALLPAPER_ID, newBlurredId).apply();
             } catch (IOException e) {
                 //ntd
@@ -197,17 +143,11 @@ public class MediaBlurClockController extends BaseLockscreenController
 
     @Override
     protected void cleanup() {
-        mCleanedUp = true;
-        if (mStatusBarStateController != null) {
-            mStatusBarStateController.removeCallback(this);
-        }
         if (!DEBUG_MODE && mMediaControlsGlassManager != null) {
             mMediaControlsGlassManager.cleanup();
-            mMediaControlsGlassManager = null;
         }
         if (mMusicController != null) {
             mMusicController.cleanup();
-            mMusicController = null;
         }
         unregisterMediaListener();
         mExecutor.shutdown();
@@ -397,7 +337,6 @@ public class MediaBlurClockController extends BaseLockscreenController
 
     @Override
     public void onTimeTick() {
-        if (mCleanedUp || mContext == null) return;
         mDateView.setText(LockscreenClockUtils.getCurrentTimeString(mContext.getString(R.string.date_format)));
         mTimeView.setText(LockscreenClockUtils.getCurrentTimeString("HH:mm"));
         applyStyles();
@@ -424,7 +363,6 @@ public class MediaBlurClockController extends BaseLockscreenController
 
     @Override
     public void onMetadataChanged(String title, String artist, Bitmap albumArt) {
-        if (mCleanedUp || mContext == null) return;
         mSongTitleView.setText(title != null ? title : mContext.getString(R.string.default_song_title));
         mSongArtistView.setText(artist != null ? artist : mContext.getString(R.string.default_song_artist));
         if (albumArt != null) {
@@ -436,7 +374,6 @@ public class MediaBlurClockController extends BaseLockscreenController
 
     @Override
     public void onPlaybackStateChanged(boolean isPlaying) {
-        if (mCleanedUp || mContext == null) return;
         if (DEBUG_MODE && mPlayPauseButton instanceof ImageView) {
             ((ImageView) mPlayPauseButton).setImageResource(isPlaying ? R.drawable.avium_ic_media_pause : R.drawable.avium_ic_media_play);
         } else if (!DEBUG_MODE && mMediaControlsGlassManager != null) {
@@ -451,7 +388,6 @@ public class MediaBlurClockController extends BaseLockscreenController
 
     @Override
     public void onProgressChanged(long currentPosition, long duration) {
-        if (mCleanedUp || mSeekBarProgress == null || mSeekBarBackground == null) return;
         if (duration <= 0) {
             ViewGroup.LayoutParams params = mSeekBarProgress.getLayoutParams();
             params.width = 0;
@@ -483,7 +419,6 @@ public class MediaBlurClockController extends BaseLockscreenController
 
     @Override
     public void onActiveSessionsChanged(List<MediaController> controllers) {
-        if (mCleanedUp) return;
         if (mMusicController != null) {
             mMusicController.cleanup();
             mMusicController = null;
@@ -496,7 +431,6 @@ public class MediaBlurClockController extends BaseLockscreenController
                 mSeekBarProgress.setVisibility(View.VISIBLE);
             }
             mMusicController = new MusicController(controllers.get(0), this);
-            mMusicController.setActive(isPollingActive());
         } else {
             if (mSeekBarBackground != null) {
                 mSeekBarBackground.setVisibility(View.GONE);

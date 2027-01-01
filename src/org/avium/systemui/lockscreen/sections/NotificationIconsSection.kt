@@ -47,8 +47,8 @@ import androidx.core.view.setPadding
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import com.android.internal.graphics.drawable.BackgroundBlurDrawable
+import org.avium.motion.blur.AviumBlurMaterialPresets
 import com.android.systemui.animation.view.LaunchableFrameLayout
-import com.android.systemui.bouncer.domain.interactor.PrimaryBouncerInteractor
 import com.android.systemui.dagger.SysUISingleton
 import com.android.systemui.dagger.qualifiers.Main
 import com.android.systemui.keyguard.shared.model.KeyguardSection
@@ -78,7 +78,6 @@ import javax.inject.Provider
 import kotlinx.coroutines.DisposableHandle
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.launch
 import org.avium.systemui.lockscreen.util.CustomLockscreenSettings
 import org.avium.systemui.lockscreen.util.NotificationTileTransition
 
@@ -111,7 +110,6 @@ constructor(
     private val visibilityProvider: KeyguardNotificationVisibilityProvider,
     private val statusBarStateController: StatusBarStateController,
     private val keyguardViewManager: Provider<StatusBarKeyguardViewManager>,
-    private val primaryBouncerInteractor: PrimaryBouncerInteractor,
     private val shadeTransitionController: Provider<LockscreenShadeTransitionController>,
     qsExpansionPathInterpolator: QSExpansionPathInterpolator,
 ) : KeyguardSection() {
@@ -122,6 +120,8 @@ constructor(
     private var iconsContainer: LinearLayout? = null
     private var blurDrawable: BackgroundBlurDrawable? = null
     private var panelBlurDrawable: BackgroundBlurDrawable? = null
+    private var blurPreDrawHost: View? = null
+    private var blurPreDrawRegistered = false
     private val blurPreDrawListener =
         ViewTreeObserver.OnPreDrawListener {
             updateBlurSurfaces()
@@ -221,6 +221,7 @@ constructor(
                 }
                 updateCustomContainerMode()
                 refreshIcons()
+                updateBlurSurfaces()
             }
         }
 
@@ -274,7 +275,7 @@ constructor(
         removeViews(parent)
         if (!CustomLockscreenSettings.isEnabled()) return
 
-        parent.viewTreeObserver.addOnPreDrawListener(blurPreDrawListener)
+        blurPreDrawHost = parent
         drawerBackdrop =
             View(context)
                 .apply {
@@ -316,7 +317,7 @@ constructor(
         velocityTrackerCleanups.forEach { it() }
         velocityTrackerCleanups.clear()
         setCustomContainerMode(false)
-        parent.viewTreeObserver.removeOnPreDrawListener(blurPreDrawListener)
+        detachBlurPreDrawListener(parent)
         blurDrawable?.setBlurRadius(0)
         panelBlurDrawable?.setBlurRadius(0)
         panelBlurDrawable = null
@@ -348,62 +349,42 @@ constructor(
         mediaBinding =
             capsuleContainer?.repeatWhenAttached {
                 repeatOnLifecycle(Lifecycle.State.CREATED) {
-                    launch {
-                        combine(
-                                primaryBouncerInteractor.isShowing,
-                                primaryBouncerInteractor.isShowingSoon,
-                            ) { showing, showingSoon ->
-                                showing || showingSoon
-                            }
-                            .collect { bouncerShowing ->
-                                if (
-                                    bouncerShowing &&
-                                        (drawerProgress > 0f || drawerTransition.isRunning)
-                                ) {
-                                    closeDrawerImmediately()
+                    combine(
+                            mediaPipelineRepository.currentUserEntries,
+                            mediaPipelineRepository.allowMediaPlayerOnLockscreen,
+                            mediaRevision,
+                            activeMediaSessions,
+                        ) { entries, allowed, _, sessions ->
+                            val player =
+                                if (allowed)
+                                    (entries.values + mediaEntries.values)
+                                        .filter { it.active }
+                                        .sortedWith(
+                                            compareByDescending<MediaData> { it.isPlaying == true }
+                                                .thenByDescending { it.lastActive }
+                                        )
+                                        .firstOrNull()
+                                else null
+                            val activeSessions =
+                                if (allowed) {
+                                    sessions.filter(::isActivePlaybackSession)
+                                } else {
+                                    emptyList()
                                 }
-                            }
-                    }
-                    launch {
-                        combine(
-                                mediaPipelineRepository.currentUserEntries,
-                                mediaPipelineRepository.allowMediaPlayerOnLockscreen,
-                                mediaRevision,
-                                activeMediaSessions,
-                            ) { entries, allowed, _, sessions ->
-                                val player =
-                                    if (allowed)
-                                        (entries.values + mediaEntries.values)
-                                            .filter { it.active }
-                                            .sortedWith(
-                                                compareByDescending<MediaData> {
-                                                        it.isPlaying == true
-                                                    }
-                                                    .thenByDescending { it.lastActive }
-                                            )
-                                            .firstOrNull()
-                                    else null
-                                val activeSessions =
-                                    if (allowed) {
-                                        sessions.filter(::isActivePlaybackSession)
-                                    } else {
-                                        emptyList()
-                                    }
-                                val sessionPackages =
-                                    activeSessions.mapNotNull { it.packageName }.toSet()
-                                val available =
-                                    allowed &&
-                                        (activeSessions.isNotEmpty() ||
-                                            mediaDataManager.hasActiveMedia())
-                                Triple(player, sessionPackages, available)
-                            }
-                            .collect { (player, sessionPackages, available) ->
-                                mediaPlayer = player
-                                activeMediaSessionPackages = sessionPackages
-                                hasMedia = available
-                                refreshIcons()
-                            }
-                    }
+                            val sessionPackages =
+                                activeSessions.mapNotNull { it.packageName }.toSet()
+                            val available =
+                                allowed &&
+                                    (activeSessions.isNotEmpty() ||
+                                        mediaDataManager.hasActiveMedia())
+                            Triple(player, sessionPackages, available)
+                        }
+                        .collect { (player, sessionPackages, available) ->
+                            mediaPlayer = player
+                            activeMediaSessionPackages = sessionPackages
+                            hasMedia = available
+                            refreshIcons()
+                        }
                 }
             }
         if (!listening) {
@@ -588,12 +569,8 @@ constructor(
 
     private fun createFloatingPanel(context: Context): LaunchableFrameLayout {
         val density = context.resources.displayMetrics.density
-        val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
         return object : LaunchableFrameLayout(context) {
                 private var blankSpaceGesture = false
-                private var pullDownFromTopCandidate = false
-                private var downX = 0f
-                private var downY = 0f
 
                 override fun dispatchTouchEvent(event: MotionEvent): Boolean {
                     if (event.actionMasked == MotionEvent.ACTION_DOWN) {
@@ -610,49 +587,14 @@ constructor(
                 }
 
                 override fun onInterceptTouchEvent(event: MotionEvent): Boolean {
-                    val stack = notificationStackController.view
-                    when (event.actionMasked) {
-                        MotionEvent.ACTION_DOWN -> {
-                            downX = event.x
-                            downY = event.y
-                            blankSpaceGesture =
-                                event.y < 32f * density ||
-                                    stack.isBelowLastNotification(
-                                        event.x - stack.x,
-                                        event.y - stack.y,
-                                    )
-                            pullDownFromTopCandidate = !blankSpaceGesture && stack.isScrolledToTop()
-                            return blankSpaceGesture
-                        }
-                        MotionEvent.ACTION_MOVE -> {
-                            if (blankSpaceGesture) return true
-                            if (!pullDownFromTopCandidate) return false
-                            val dx = kotlin.math.abs(event.x - downX)
-                            val dy = event.y - downY
-                            if (dx > touchSlop && dx >= kotlin.math.abs(dy)) {
-                                // Horizontal card swipe (dismiss/snooze) owns this gesture.
-                                pullDownFromTopCandidate = false
-                                return false
-                            }
-                            if (dy < -touchSlop) {
-                                // Upward scroll owns this gesture.
-                                pullDownFromTopCandidate = false
-                                return false
-                            }
-                            if (dy > touchSlop && dy > dx && stack.isScrolledToTop()) {
-                                pullDownFromTopCandidate = false
-                                return true
-                            }
-                            return false
-                        }
-                        MotionEvent.ACTION_UP,
-                        MotionEvent.ACTION_CANCEL -> {
-                            blankSpaceGesture = false
-                            pullDownFromTopCandidate = false
-                            return false
-                        }
-                        else -> return blankSpaceGesture
+                    if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+                        val stack = notificationStackController.view
+                        blankSpaceGesture =
+                            event.y < 32f * density ||
+                                stack.isBelowLastNotification(event.x - stack.x, event.y - stack.y)
                     }
+                    // Card gestures remain owned by the native notification and media views.
+                    return blankSpaceGesture
                 }
             }
             .apply {
@@ -707,6 +649,7 @@ constructor(
                                 blur.setBlurRadius(0)
                                 panelBlurDrawable?.setBlurRadius(0)
                                 panelBlurDrawable = blur
+                                syncBlurPreDrawListener()
                                 blur.setColor(android.graphics.Color.TRANSPARENT)
                                 view.background =
                                     object :
@@ -734,6 +677,7 @@ constructor(
                         override fun onViewDetachedFromWindow(view: View) {
                             panelBlurDrawable?.setBlurRadius(0)
                             panelBlurDrawable = null
+                            syncBlurPreDrawListener()
                         }
                     }
                 )
@@ -794,11 +738,15 @@ constructor(
         parent.requestLayout()
     }
 
-    private fun ensureDrawerTransitionPrepared(): Boolean {
+    private fun prepareDrawer(): Boolean {
+        if (!customContainerMode || statusBarStateController.isDozing || shadeProgress > 0f) {
+            return false
+        }
         val panel = floatingPanel ?: return false
         val capsule = capsuleContainer ?: return false
         if (!panel.isLaidOut || !capsule.isLaidOut) return false
-        if (!drawerTransition.isPrepared) {
+        moveNotificationStackToFloatingPanel()
+        if (drawerProgress == 0f && !drawerTransition.isRunning) {
             // The burn-in Layer reapplies translations on every pre-draw. Let this
             // transition own the tile position until it returns to ambient placement.
             (capsule.parent as? ConstraintLayout)
@@ -811,22 +759,6 @@ constructor(
                 CAPSULE_RADIUS_DP * density,
                 PANEL_RADIUS_DP * density,
             )
-            if (drawerProgress > 0f) {
-                drawerTransition.setPosition(drawerProgress)
-            }
-        }
-        return true
-    }
-
-    private fun prepareDrawer(): Boolean {
-        if (!customContainerMode || statusBarStateController.isDozing || shadeProgress > 0f) {
-            return false
-        }
-        val panel = floatingPanel ?: return false
-        val wasIdleClosed = drawerProgress == 0f && !drawerTransition.isRunning
-        if (!ensureDrawerTransitionPrepared()) return false
-        moveNotificationStackToFloatingPanel()
-        if (wasIdleClosed) {
             setDrawerProgress(0f)
         }
         panel.visibility = View.VISIBLE
@@ -842,22 +774,12 @@ constructor(
         updateBlurSurfaces()
     }
 
-    private fun animateDrawerTo(
-        target: Float,
-        velocityPerSec: Float = 0f,
-        onFinished: (() -> Unit)? = null,
-    ) {
-        if (target == 0f && !ensureDrawerTransitionPrepared()) {
-            closeDrawerImmediately()
-            onFinished?.invoke()
-            return
-        }
-        drawerTransition.animateTo(drawerProgress, target, velocityPerSec, ::setDrawerProgress) {
+    private fun animateDrawerTo(target: Float, onFinished: (() -> Unit)? = null) {
+        drawerTransition.animateTo(drawerProgress, target, ::setDrawerProgress) {
             setDrawerProgress(target)
             if (target == 0f) {
                 closeDrawerImmediately()
             } else {
-                drawerTransition.finishOpen()
                 updateCapsuleVisibility()
                 updateCapsuleAppearance()
             }
@@ -870,12 +792,12 @@ constructor(
         animateDrawerTo(1f)
     }
 
-    private fun closeDrawer(velocityPerSec: Float = 0f, onClosed: (() -> Unit)? = null) {
+    private fun closeDrawer(onClosed: (() -> Unit)? = null) {
         if (drawerProgress == 0f && !drawerTransition.isRunning) {
             onClosed?.invoke()
             return
         }
-        animateDrawerTo(0f, velocityPerSec, onClosed)
+        animateDrawerTo(0f, onClosed)
     }
 
     private fun closeDrawerImmediately() {
@@ -883,7 +805,6 @@ constructor(
         drawerTransition.reset()
         drawerProgress = 0f
         notificationStackController.view.setLockscreenDrawerShowing(false)
-        notificationStackController.view.resetLockscreenDrawerScroll()
         drawerBackdrop?.visibility = View.INVISIBLE
         floatingPanel?.apply {
             alpha = 0f
@@ -942,7 +863,6 @@ constructor(
         var startY = 0f
         var startProgress = 0f
         var dragging = false
-        var touchActive = false
         var velocity: VelocityTracker? = null
         var gestureGeneration = -1
         val recycleVelocity = {
@@ -960,23 +880,8 @@ constructor(
             }
         )
         return View.OnTouchListener { view, event ->
-            val action = event.actionMasked
-            if (action == MotionEvent.ACTION_DOWN) {
+            if (event.actionMasked == MotionEvent.ACTION_DOWN) {
                 gestureGeneration = drawerGestureGeneration
-                touchActive = true
-            } else if (!touchActive && action == MotionEvent.ACTION_MOVE) {
-                // Intercepted mid-gesture from a pull-down on the scrolled-to-top list.
-                gestureGeneration = drawerGestureGeneration
-                touchActive = true
-                startX = event.rawX
-                startY = event.rawY
-                startProgress = drawerProgress
-                dragging = true
-                velocity?.recycle()
-                velocity = VelocityTracker.obtain().also { addRawMovement(it, event) }
-                ensureDrawerTransitionPrepared()
-                drawerTransition.beginInteraction()
-                view.parent?.requestDisallowInterceptTouchEvent(true)
             }
             if (
                 !customContainerMode ||
@@ -985,13 +890,12 @@ constructor(
             ) {
                 view.parent?.requestDisallowInterceptTouchEvent(false)
                 dragging = false
-                touchActive = false
                 velocity?.recycle()
                 velocity = null
                 return@OnTouchListener gestureGeneration != drawerGestureGeneration
             }
             addRawMovement(velocity, event)
-            when (action) {
+            when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     startX = event.rawX
                     startY = event.rawY
@@ -999,7 +903,6 @@ constructor(
                     dragging = false
                     velocity?.recycle()
                     velocity = VelocityTracker.obtain().also { addRawMovement(it, event) }
-                    ensureDrawerTransitionPrepared()
                     drawerTransition.beginInteraction()
                     view.parent?.requestDisallowInterceptTouchEvent(true)
                     true
@@ -1023,12 +926,10 @@ constructor(
                     val dx = event.rawX - startX
                     velocity?.computeCurrentVelocity(1000)
                     val speed = velocity?.yVelocity ?: 0f
-                    val progressVelocity = -speed / dragRange()
                     velocity?.recycle()
                     velocity = null
                     when {
-                        action == MotionEvent.ACTION_CANCEL ->
-                            animateDrawerTo(if (drawerProgress > 0.5f) 1f else 0f)
+                        event.actionMasked == MotionEvent.ACTION_CANCEL -> animateDrawerTo(1f)
                         dragging && dy < -48f * context.resources.displayMetrics.density -> {
                             closeDrawer {
                                 if (
@@ -1050,13 +951,12 @@ constructor(
                                 if (kotlin.math.abs(speed) > config.scaledMinimumFlingVelocity) {
                                     speed < 0f
                                 } else drawerProgress > 0.5f
-                            animateDrawerTo(if (open) 1f else 0f, progressVelocity)
+                            animateDrawerTo(if (open) 1f else 0f)
                         }
                         kotlin.math.abs(dx) < slop && kotlin.math.abs(dy) < slop -> closeDrawer()
-                        else -> animateDrawerTo(1f, progressVelocity)
+                        else -> animateDrawerTo(1f)
                     }
                     dragging = false
-                    touchActive = false
                     true
                 }
                 else -> false
@@ -1128,7 +1028,6 @@ constructor(
                         view.parent?.requestDisallowInterceptTouchEvent(false)
                         velocity?.computeCurrentVelocity(1000)
                         val speed = velocity?.yVelocity ?: 0f
-                        val progressVelocity = -speed / dragRange()
                         velocity?.recycle()
                         velocity = null
                         if (dragging) {
@@ -1139,7 +1038,7 @@ constructor(
                                     ) {
                                         speed < 0f
                                     } else drawerProgress > 0.5f
-                            animateDrawerTo(if (open) 1f else 0f, progressVelocity)
+                            animateDrawerTo(if (open) 1f else 0f)
                         } else if (
                             event.actionMasked == MotionEvent.ACTION_UP &&
                                 kotlin.math.abs(event.rawX - startX) < slop &&
@@ -1147,7 +1046,7 @@ constructor(
                         ) {
                             view.performClick()
                         } else if (drawerTransition.isRunning) {
-                            animateDrawerTo(if (drawerProgress > 0.5f) 1f else 0f, progressVelocity)
+                            animateDrawerTo(if (drawerProgress > 0.5f) 1f else 0f)
                         }
                         dragging = false
                         true
@@ -1235,6 +1134,7 @@ constructor(
                     Configuration.UI_MODE_NIGHT_YES
             drawable.setColor(android.graphics.Color.TRANSPARENT)
             blurDrawable = drawable
+            syncBlurPreDrawListener()
             view.background =
                 LayerDrawable(
                     arrayOf(
@@ -1250,6 +1150,43 @@ constructor(
         }
     }
 
+    private fun syncBlurPreDrawListener() {
+        val host = blurPreDrawHost
+        val shouldListen =
+            host != null &&
+                customContainerMode &&
+                !statusBarStateController.isDozing &&
+                !batteryController.isPowerSave &&
+                (blurDrawable != null || panelBlurDrawable != null)
+        if (shouldListen == blurPreDrawRegistered) return
+        if (shouldListen) {
+            val vto = host!!.viewTreeObserver
+            if (vto.isAlive) {
+                vto.addOnPreDrawListener(blurPreDrawListener)
+                blurPreDrawRegistered = true
+            }
+        } else {
+            val vto = host?.viewTreeObserver
+            if (vto != null && vto.isAlive) {
+                vto.removeOnPreDrawListener(blurPreDrawListener)
+            }
+            blurPreDrawRegistered = false
+        }
+    }
+
+    private fun detachBlurPreDrawListener(parent: View) {
+        val parentVto = parent.viewTreeObserver
+        if (parentVto.isAlive) {
+            parentVto.removeOnPreDrawListener(blurPreDrawListener)
+        }
+        val hostVto = blurPreDrawHost?.viewTreeObserver
+        if (hostVto != null && hostVto !== parentVto && hostVto.isAlive) {
+            hostVto.removeOnPreDrawListener(blurPreDrawListener)
+        }
+        blurPreDrawRegistered = false
+        blurPreDrawHost = null
+    }
+
     /** Background blur regions do not inherit RenderNode alpha or ancestor visibility. */
     private fun updateBlurSurfaces() {
         val active =
@@ -1261,14 +1198,15 @@ constructor(
             capsuleContainer,
             blurDrawable,
             active && atRest && drawerProgress == 0f && shadeProgress == 0f,
-            18f,
+            AviumBlurMaterialPresets.COMPACT_BLUR_RADIUS_DP,
         )
         updateBlurSurface(
             floatingPanel,
             panelBlurDrawable,
             active && (drawerTransition.isRunning || drawerProgress > 0f) && shadeProgress == 0f,
-            24f,
+            AviumBlurMaterialPresets.STANDARD_BLUR_RADIUS_DP,
         )
+        syncBlurPreDrawListener()
     }
 
     private fun updateBlurSurface(
@@ -1298,24 +1236,36 @@ constructor(
         }
         // Explicitly remove inactive regions from the aggregator. Relying on the
         // RenderNode's positionLost callback leaves stale blur during keyguard fades.
+        val wasVisible = drawable.isVisible
         val visible = alpha > 0f
         drawable.setVisible(visible, false)
         drawable.setAlpha((255f * alpha.coerceIn(0f, 1f)).toInt())
         if (visible && view != null) {
             // View clipping does not constrain SurfaceFlinger's blur region. Give
-            // the drawable the actual revealed bounds on every frame, including
-            // reverse drags and layout changes, so blur never precedes the panel.
-            // Set bounds after visibility/alpha to rebuild the drawable cutout path.
+            // the drawable the actual revealed bounds when visibility or bounds change.
             val clip = view.clipBounds
-            drawable.setBounds(
-                clip?.left ?: 0,
-                clip?.top ?: 0,
-                clip?.right ?: view.width,
-                clip?.bottom ?: view.height,
-            )
+            val left = clip?.left ?: 0
+            val top = clip?.top ?: 0
+            val right = clip?.right ?: view.width
+            val bottom = clip?.bottom ?: view.height
+            val bounds = drawable.bounds
+            if (
+                !wasVisible ||
+                    bounds.left != left ||
+                    bounds.top != top ||
+                    bounds.right != right ||
+                    bounds.bottom != bottom
+            ) {
+                drawable.setBounds(left, top, right, bottom)
+            }
         }
-        drawable.setBlurRadius(
-            if (alpha > 0f) (radiusDp * context.resources.displayMetrics.density).toInt() else 0
+        val rPx = if (alpha > 0f) (radiusDp * context.resources.displayMetrics.density).toInt() else 0
+        drawable.setBlurRadius(rPx)
+        AviumBlurMaterialPresets.applyToDrawable(
+            drawable,
+            AviumBlurMaterialPresets.isNightMode(context.resources),
+            if (rPx > 0) alpha.coerceIn(0f, 1f) else 0f,
+            AviumBlurMaterialPresets.Style.PANEL,
         )
     }
 
@@ -1423,7 +1373,11 @@ constructor(
     private fun getAppIcon(sbn: StatusBarNotification): Drawable? =
         try {
             val appInfo =
-                packageManager.getApplicationInfoAsUser(sbn.packageName, 0, resolveSbnUserId(sbn))
+                packageManager.getApplicationInfoAsUser(
+                    sbn.packageName,
+                    0,
+                    resolveSbnUserId(sbn),
+                )
             packageManager.getApplicationIcon(appInfo)
         } catch (_: PackageManager.NameNotFoundException) {
             null

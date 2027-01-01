@@ -5,17 +5,11 @@
 
 package org.avium.systemui.keyguard.di
 
-import android.content.Context
 import com.android.systemui.CoreStartable
-import com.android.systemui.dagger.SysUISingleton
-import com.android.systemui.statusbar.phone.StatusBarKeyguardViewManager
 import dagger.Binds
-import dagger.Lazy
 import dagger.Module
-import dagger.Provides
 import dagger.multibindings.ClassKey
 import dagger.multibindings.IntoMap
-import org.avium.systemui.keyguard.AviumMusicLockscreenController
 import org.avium.systemui.keyguard.AviumMusicLockscreenManager
 
 @Module
@@ -27,15 +21,4 @@ abstract class AviumKeyguardModule {
     abstract fun bindAviumMusicLockscreenManager(
         impl: AviumMusicLockscreenManager,
     ): CoreStartable
-
-    companion object {
-        @Provides
-        @SysUISingleton
-        fun provideAviumMusicLockscreenController(
-            context: Context,
-            statusBarKeyguardViewManagerProvider: Lazy<StatusBarKeyguardViewManager>,
-        ): AviumMusicLockscreenController {
-            return AviumMusicLockscreenController(context, statusBarKeyguardViewManagerProvider)
-        }
-    }
 }

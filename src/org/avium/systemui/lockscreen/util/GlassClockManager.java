@@ -59,10 +59,7 @@ import com.android.systemui.statusbar.StatusBarState;
 
 import org.avium.systemui.depthwallpaper.DepthWallpaperSwitch;
 import org.avium.systemui.depthwallpaper.DepthWallpaperSetup;
-import org.avium.systemui.depthwallpaper.DepthWallpaperZoomState;
 
-import kotlin.Unit;
-import kotlin.jvm.functions.Function1;
 
 public class GlassClockManager implements StatusBarStateController.StateListener {
 
@@ -167,14 +164,6 @@ public class GlassClockManager implements StatusBarStateController.StateListener
         }
     };
 
-    private final Function1<Float, Unit> mZoomListener = zoom -> {
-        mMainHandler.post(() -> {
-            resetStaticBackdropCapture();
-            scheduleCapture();
-        });
-        return Unit.INSTANCE;
-    };
-
     private void scheduleCapture() {
         mMainHandler.removeCallbacks(mCaptureTick);
         if (!mDestroyed && mIsOnKeyguard && !mIsDozing) {
@@ -240,7 +229,6 @@ public class GlassClockManager implements StatusBarStateController.StateListener
         };
         IntentFilter filter = new IntentFilter(Intent.ACTION_WALLPAPER_CHANGED);
         mContext.registerReceiver(mWallpaperReceiver, filter);
-        DepthWallpaperZoomState.INSTANCE.addListener(mZoomListener);
 
         try {
             mStatusBarStateController = Dependency.get(StatusBarStateController.class);
@@ -279,6 +267,7 @@ public class GlassClockManager implements StatusBarStateController.StateListener
         if (mDestroyed) return;
         WallpaperManager wallpaperManager = WallpaperManager.getInstance(mContext);
         Bitmap wallpaperBitmap = null;
+        boolean ownsWallpaperBitmap = false;
         try {
             if (DepthWallpaperSwitch.INSTANCE.isEnabled(mContext)) {
                 File file = new File(CUSTOM_WALLPAPER_PATH);
@@ -287,6 +276,7 @@ public class GlassClockManager implements StatusBarStateController.StateListener
                     options.inPreferredConfig = Bitmap.Config.ARGB_8888;
                     wallpaperBitmap = BitmapFactory.decodeFile(file.getAbsolutePath(), options);
                     if (wallpaperBitmap != null) {
+                        ownsWallpaperBitmap = true;
                         Log.d(TAG, "Loaded custom depth wallpaper for glass clock.");
                     }
                 }
@@ -298,6 +288,9 @@ public class GlassClockManager implements StatusBarStateController.StateListener
             try (ParcelFileDescriptor pfd = wallpaperManager.getWallpaperFile(WallpaperManager.FLAG_LOCK)) {
                 if (pfd != null) {
                     wallpaperBitmap = BitmapFactory.decodeFileDescriptor(pfd.getFileDescriptor());
+                    if (wallpaperBitmap != null) {
+                        ownsWallpaperBitmap = true;
+                    }
                 }
             } catch (IOException | SecurityException e) {
                 // do nothing 
@@ -308,6 +301,9 @@ public class GlassClockManager implements StatusBarStateController.StateListener
             try (ParcelFileDescriptor pfd = wallpaperManager.getWallpaperFile(WallpaperManager.FLAG_SYSTEM)) {
                 if (pfd != null) {
                     wallpaperBitmap = BitmapFactory.decodeFileDescriptor(pfd.getFileDescriptor());
+                    if (wallpaperBitmap != null) {
+                        ownsWallpaperBitmap = true;
+                    }
                 }
             } catch (IOException | SecurityException e) {
                 //do nothing
@@ -335,6 +331,7 @@ public class GlassClockManager implements StatusBarStateController.StateListener
 
                     try {
                         wallpaperBitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+                        ownsWallpaperBitmap = true;
                         Canvas canvas = new Canvas(wallpaperBitmap);
                         wallpaperDrawable.setBounds(0, 0, canvas.getWidth(), canvas.getHeight());
                         wallpaperDrawable.draw(canvas);
@@ -347,10 +344,23 @@ public class GlassClockManager implements StatusBarStateController.StateListener
 
         if (wallpaperBitmap != null) {
             Bitmap newBlurred = blurBitmap(wallpaperBitmap, 25f);
-            
+            if (ownsWallpaperBitmap && wallpaperBitmap != newBlurred && !wallpaperBitmap.isRecycled()) {
+                wallpaperBitmap.recycle();
+            }
             final Bitmap finalBlurred = newBlurred;
+            if (mDestroyed) {
+                if (finalBlurred != null && !finalBlurred.isRecycled()) {
+                    finalBlurred.recycle();
+                }
+                return;
+            }
             mMainHandler.post(() -> {
-                if (mDestroyed) return;
+                if (mDestroyed) {
+                    if (finalBlurred != null && !finalBlurred.isRecycled()) {
+                        finalBlurred.recycle();
+                    }
+                    return;
+                }
                 // RenderThread can still reference the previous bitmap's display list.
                 mBlurredWallpaperBitmap = finalBlurred;
                 invalidateDigitViews();
@@ -395,8 +405,6 @@ public class GlassClockManager implements StatusBarStateController.StateListener
             mFileObserver.stopWatching();
             mFileObserver = null;
         }
-
-        DepthWallpaperZoomState.INSTANCE.removeListener(mZoomListener);
 
         if (mStatusBarStateController != null) {
             mStatusBarStateController.removeCallback(this);
@@ -806,12 +814,19 @@ public class GlassClockManager implements StatusBarStateController.StateListener
         @Override
         protected void onAttachedToWindow() {
             super.onAttachedToWindow();
+            if (mMaskBitmap == null && getWidth() > 0 && getHeight() > 0) {
+                mMaskBitmap = Bitmap.createBitmap(getWidth(), getHeight(), Bitmap.Config.ARGB_8888);
+                mMaskCanvas = new Canvas(mMaskBitmap);
+                updateMask();
+            }
             scheduleCapture();
         }
 
         @Override
         protected void onDetachedFromWindow() {
             super.onDetachedFromWindow();
+            mMaskCanvas = null;
+            mMaskBitmap = null;
         }
 
         private void updateMask() {

@@ -18,9 +18,11 @@ package org.avium.systemui.keyguard
 
 import android.animation.ObjectAnimator
 import android.content.Context
+import android.content.res.ColorStateList
 import android.graphics.Bitmap
 import android.graphics.RenderEffect
 import android.graphics.Shader
+import org.avium.motion.blur.AviumBlurFocusCurve
 import android.media.MediaMetadata
 import android.media.session.MediaController
 import android.media.session.PlaybackState
@@ -37,11 +39,14 @@ import android.widget.ImageView
 import android.widget.TextView
 import androidx.annotation.RequiresApi
 import org.avium.systemui.res.R
+import com.android.systemui.dagger.SysUISingleton
 import dagger.Lazy
+import javax.inject.Inject
 import kotlin.math.abs
 
 @RequiresApi(Build.VERSION_CODES.S)
-class AviumMusicLockscreenController(
+@SysUISingleton
+class AviumMusicLockscreenController @Inject constructor(
     private val context: Context,
     private val statusBarKeyguardViewManagerProvider: Lazy<com.android.systemui.statusbar.phone.StatusBarKeyguardViewManager>
 ) {
@@ -120,8 +125,10 @@ class AviumMusicLockscreenController(
                         
                         val progress = (abs(dy) / (v.height * 0.5f)).coerceIn(0f, 1f)
                         val scale = 1f - progress * 0.1f
-                        val rawBlur = if (dy < 0) progress * 50f else 0f
-                        val quantizedBlur = if (rawBlur < 1f) 0f else (kotlin.math.round(rawBlur / 2f) * 2f)
+                        val maxBlurPx = 34f * v.resources.displayMetrics.density
+                        val rawBlur = if (dy < 0) progress * maxBlurPx else 0f
+                        val focusedBlur = AviumBlurFocusCurve.mapContentFocusBlur(rawBlur, maxBlurPx)
+                        val quantizedBlur = if (focusedBlur < 0.5f) 0f else (kotlin.math.round(focusedBlur * 2f) / 2f)
 
                         view.scaleX = scale
                         view.scaleY = scale
@@ -271,7 +278,7 @@ class AviumMusicLockscreenController(
         if (albumArtBitmap != null) {
             albumArtView.setImageBitmap(albumArtBitmap)
         } else {
-            albumArtView.setImageResource(android.R.color.darker_gray)
+            albumArtView.setImageResource(com.android.internal.R.color.materialColorSurfaceContainerHighest)
         }
     }
 
@@ -298,14 +305,25 @@ class AviumMusicLockscreenController(
         }
     }
     
+    private fun applyDynamicThemeColors() {
+        val surfaceContainer = context.getColor(com.android.internal.R.color.materialColorSurfaceContainer)
+        val onSurface = context.getColor(com.android.internal.R.color.materialColorOnSurface)
+        val onSurfaceVariant = context.getColor(com.android.internal.R.color.materialColorOnSurfaceVariant)
+        val onSurfaceTint = ColorStateList.valueOf(onSurface)
+        view.setBackgroundColor(surfaceContainer)
+        titleView.setTextColor(onSurface)
+        artistView.setTextColor(onSurfaceVariant)
+        prevButton.imageTintList = onSurfaceTint
+        playPauseButton.imageTintList = onSurfaceTint
+        nextButton.imageTintList = onSurfaceTint
+    }
+
     fun onShown() {
-        view.animate().cancel()
-        vinylContainer.animate().cancel()
-        lastAppliedBlurRadius = 0f
         if (isDozing) {
             view.visibility = View.GONE
             return
         }
+        applyDynamicThemeColors()
         view.visibility = View.VISIBLE
         view.translationY = 0f
         view.alpha = 1f
@@ -325,11 +343,24 @@ class AviumMusicLockscreenController(
 
     fun onHidden() {
         albumArtAnimator?.cancel()
+        view.animate().cancel()
+        vinylContainer.animate().cancel()
+        velocityTracker?.recycle()
+        velocityTracker = null
+        activePointerId = MotionEvent.INVALID_POINTER_ID
+        isDragging = false
+        isVerticalDrag = false
+        if (lastAppliedBlurRadius != 0f) {
+            lastAppliedBlurRadius = 0f
+            view.setRenderEffect(null)
+        }
     }
 
     fun onDozingChanged(isDozing: Boolean) {
         this.isDozing = isDozing
-        view.animate().cancel()
+        if (view.parent == null) {
+            return
+        }
         if (isDozing) {
             view.animate()
                 .alpha(0f)

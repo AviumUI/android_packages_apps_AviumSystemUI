@@ -33,6 +33,7 @@ import android.view.ViewGroup;
 import android.webkit.WebChromeClient;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
+import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
 import android.widget.TextView;
 
@@ -56,6 +57,7 @@ public class WebViewLockscreenController implements ICustomLockScreenClock,
     private static final String EXTRA_ZIP_URI = "zip_uri";
     private static final String EXTRA_THEME_NAME = "theme_name";
     private static final String INTERFACE_NAME = "AviumLockscreen";
+    private static final WebViewClient EMPTY_WEB_VIEW_CLIENT = new WebViewClient();
 
     private Context mContext;
     private Context mReceiverContext;
@@ -63,7 +65,7 @@ public class WebViewLockscreenController implements ICustomLockScreenClock,
     private WebView mWebView;
     private FrameLayout mContainer;
     private TextView mUnlockPromptView;
-    private final Handler mMainHandler = new Handler(Looper.getMainLooper());
+    private Handler mMainHandler;
     private Handler mBgHandler;
     private HandlerThread mBgThread;
     private ThemeChangeReceiver mThemeReceiver;
@@ -72,7 +74,6 @@ public class WebViewLockscreenController implements ICustomLockScreenClock,
     private LockscreenWebViewClient mWebViewClient;
     private LockscreenJsInterface mJsInterface;
     private StatusBarStateController mStatusBarStateController;
-    private volatile boolean mDestroyed = false;
     private boolean mIsLoaded = false;
     private boolean mWebViewInitialized = false;
 
@@ -82,9 +83,9 @@ public class WebViewLockscreenController implements ICustomLockScreenClock,
 
     @Override
     public View getView(Context context) {
-        mDestroyed = false;
         mReceiverContext = context;
         mContext = context;
+        mMainHandler = new Handler(Looper.getMainLooper());
 
         mBgThread = new HandlerThread("WebViewLockscreenBg");
         mBgThread.start();
@@ -114,17 +115,16 @@ public class WebViewLockscreenController implements ICustomLockScreenClock,
 
     @Override
     public void onDozingChanged(boolean isDozing) {
-        if (mDestroyed || mWebView == null || !mIsLoaded) {
-            return;
+        if (mWebView != null && mIsLoaded) {
+            mMainHandler.post(() -> {
+                if (mWebView != null) {
+                    mWebView.evaluateJavascript(
+                            "javascript:if(typeof onAodStateChanged === 'function') onAodStateChanged(" + isDozing + ");",
+                            null
+                    );
+                }
+            });
         }
-        mMainHandler.post(() -> {
-            if (!mDestroyed && mWebView != null) {
-                mWebView.evaluateJavascript(
-                        "javascript:if(typeof onAodStateChanged === 'function') onAodStateChanged(" + isDozing + ");",
-                        null
-                );
-            }
-        });
     }
 
     private void createContainer() {
@@ -159,7 +159,7 @@ public class WebViewLockscreenController implements ICustomLockScreenClock,
     }
 
     private void initializeWebView() {
-        if (mDestroyed || mWebViewInitialized || mContext == null || mContainer == null) {
+        if (mWebViewInitialized) {
             return;
         }
         
@@ -193,7 +193,7 @@ public class WebViewLockscreenController implements ICustomLockScreenClock,
         WebSettings settings = mWebView.getSettings();
         settings.setJavaScriptEnabled(true);
         settings.setDomStorageEnabled(true);
-        settings.setAllowFileAccess(false);
+        settings.setAllowFileAccess(true);
         settings.setAllowContentAccess(false);
         settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
         settings.setCacheMode(WebSettings.LOAD_NO_CACHE);
@@ -235,27 +235,22 @@ public class WebViewLockscreenController implements ICustomLockScreenClock,
 
     private void loadCurrentTheme() {
         final Handler bgHandler = mBgHandler;
+        final Handler mainHandler = mMainHandler;
         final ThemeManagerHelper themeManager = mThemeManager;
-        if (mDestroyed || bgHandler == null || themeManager == null) {
+        if (bgHandler == null || mainHandler == null || themeManager == null) {
             return;
         }
         bgHandler.post(() -> {
-            if (mDestroyed) {
-                return;
-            }
             File indexFile = new File(themeManager.getCurrentThemeDir(), "index.html");
             if (indexFile.exists()) {
                 themeManager.cacheThemeResources();
-                if (mDestroyed) {
-                    return;
-                }
-                mMainHandler.post(() -> {
-                    if (!mDestroyed && mWebView != null) {
-                        mWebView.loadUrl(LockscreenWebViewClient.THEME_ORIGIN + "index.html");
+                mainHandler.post(() -> {
+                    if (mWebView != null) {
+                        mWebView.loadUrl("file://" + indexFile.getAbsolutePath());
                     }
                 });
             } else {
-                mMainHandler.post(() -> loadErrorPage("No theme installed"));
+                mainHandler.post(() -> loadErrorPage("No theme installed"));
             }
         });
     }
@@ -310,20 +305,16 @@ public class WebViewLockscreenController implements ICustomLockScreenClock,
     }
 
     private void handleThemeZip(String zipPath, String themeName) {
-        final Handler bgHandler = mBgHandler;
-        final ThemeManagerHelper themeManager = mThemeManager;
-        if (mDestroyed || bgHandler == null || themeManager == null
-                || zipPath == null || zipPath.isEmpty()) {
+        if (mBgHandler == null || zipPath == null || zipPath.isEmpty()) {
             return;
         }
         if (!isValidThemeName(themeName)) {
             Log.w(TAG, "Rejected invalid lockscreen theme name");
             return;
         }
-        bgHandler.post(() -> {
-            if (mDestroyed) {
-                return;
-            }
+        final Handler mainHandler = mMainHandler;
+        final ThemeManagerHelper themeManager = mThemeManager;
+        mBgHandler.post(() -> {
             File zipFile = new File(zipPath);
             if (!isAllowedZipFile(zipFile)) {
                 Log.w(TAG, "Rejected lockscreen theme zip outside allowed staging directories");
@@ -333,11 +324,8 @@ public class WebViewLockscreenController implements ICustomLockScreenClock,
             if (success) {
                 zipFile.delete();
                 CustomLockscreenSettings.clearThemeZipPath();
-                if (mDestroyed) {
-                    return;
-                }
-                mMainHandler.post(() -> {
-                    if (mDestroyed || !mWebViewInitialized || mWebView == null) return;
+                mainHandler.post(() -> {
+                    if (!mWebViewInitialized || mWebView == null) return;
                     if (mJsInterface != null) {
                         mJsInterface.setThemeName(themeName);
                     }
@@ -353,7 +341,7 @@ public class WebViewLockscreenController implements ICustomLockScreenClock,
     }
 
     private void loadErrorPage(String message) {
-        if (mDestroyed || mWebView == null) {
+        if (mWebView == null) {
             return;
         }
         String html = "<html><body style='background:transparent;color:white;text-align:center;padding-top:50%;'>" +
@@ -365,29 +353,27 @@ public class WebViewLockscreenController implements ICustomLockScreenClock,
 
     @Override
     public void onTimeTick() {
-        if (mDestroyed || mWebView == null || !mIsLoaded) {
-            return;
+        if (mWebView != null && mIsLoaded) {
+            mMainHandler.post(() -> {
+                if (mWebView != null) {
+                    mWebView.evaluateJavascript("javascript:if(typeof onTimeTick === 'function') onTimeTick();", null);
+                }
+            });
         }
-        mMainHandler.post(() -> {
-            if (!mDestroyed && mWebView != null) {
-                mWebView.evaluateJavascript("javascript:if(typeof onTimeTick === 'function') onTimeTick();", null);
-            }
-        });
     }
 
     @Override
     public void onNotificationStateChanged(boolean hasNotifications) {
-        if (mDestroyed || mWebView == null || !mIsLoaded) {
-            return;
+        if (mWebView != null && mIsLoaded) {
+            mMainHandler.post(() -> {
+                if (mWebView != null) {
+                    mWebView.evaluateJavascript(
+                            "javascript:if(typeof onNotificationStateChanged === 'function') onNotificationStateChanged(" + hasNotifications + ");",
+                            null
+                    );
+                }
+            });
         }
-        mMainHandler.post(() -> {
-            if (!mDestroyed && mWebView != null) {
-                mWebView.evaluateJavascript(
-                        "javascript:if(typeof onNotificationStateChanged === 'function') onNotificationStateChanged(" + hasNotifications + ");",
-                        null
-                );
-            }
-        });
     }
 
     @Override
@@ -396,28 +382,20 @@ public class WebViewLockscreenController implements ICustomLockScreenClock,
 
     @Override
     public void onDestroy() {
-        mDestroyed = true;
         mIsLoaded = false;
         mWebViewInitialized = false;
-        mMainHandler.removeCallbacksAndMessages(null);
 
         if (mStatusBarStateController != null) {
             mStatusBarStateController.removeCallback(this);
         }
 
-        if (mThemeReceiver != null && mReceiverContext != null) {
-            try {
-                mReceiverContext.unregisterReceiver(mThemeReceiver);
-            } catch (IllegalArgumentException ignored) {
-            }
+        if (mThemeReceiver != null) {
+            mReceiverContext.unregisterReceiver(mThemeReceiver);
             mThemeReceiver = null;
         }
 
-        if (mUserUnlockReceiver != null && mReceiverContext != null) {
-            try {
-                mReceiverContext.unregisterReceiver(mUserUnlockReceiver);
-            } catch (IllegalArgumentException ignored) {
-            }
+        if (mUserUnlockReceiver != null) {
+            mReceiverContext.unregisterReceiver(mUserUnlockReceiver);
             mUserUnlockReceiver = null;
         }
 
@@ -427,27 +405,52 @@ public class WebViewLockscreenController implements ICustomLockScreenClock,
         }
         mBgHandler = null;
 
-        if (mContainer != null) {
-            mContainer.removeAllViews();
-            mContainer = null;
+        if (mMainHandler != null) {
+            mMainHandler.removeCallbacksAndMessages(null);
         }
 
         if (mWebView != null) {
             if (mWebView.getParent() instanceof ViewGroup) {
                 ((ViewGroup) mWebView.getParent()).removeView(mWebView);
             }
+            mWebView.removeJavascriptInterface(INTERFACE_NAME);
+            mWebView.setWebViewClient(EMPTY_WEB_VIEW_CLIENT);
+            mWebView.setWebChromeClient(null);
             mWebView.stopLoading();
             mWebView.loadUrl("about:blank");
             mWebView.removeAllViews();
             mWebView.destroy();
             mWebView = null;
         }
+
+        if (mContainer != null) {
+            mContainer.removeAllViews();
+            mContainer = null;
+        }
+
+        if (mWebViewClient != null) {
+            mWebViewClient.setOnPageFinishedCallback(null);
+            mWebViewClient = null;
+        }
+        if (mJsInterface != null) {
+            mJsInterface.setStatusBarStateController(null);
+            mJsInterface = null;
+        }
+        if (mThemeManager != null) {
+            mThemeManager.getResourceCache().clear();
+            mThemeManager = null;
+        }
+        mUnlockPromptView = null;
+        mContext = null;
+        mReceiverContext = null;
+        mCredentialContext = null;
+        mMainHandler = null;
     }
 
     private class ThemeChangeReceiver extends BroadcastReceiver {
         @Override
         public void onReceive(Context context, Intent intent) {
-            if (mDestroyed || intent == null) return;
+            if (intent == null) return;
 
             String action = intent.getAction();
             if (ACTION_APPLY_THEME.equals(action)) {
@@ -465,11 +468,11 @@ public class WebViewLockscreenController implements ICustomLockScreenClock,
     private class UserUnlockReceiver extends BroadcastReceiver {
         @Override
         public void onReceive(Context context, Intent intent) {
-            if (mDestroyed || intent == null) return;
-
+            if (intent == null) return;
+            
             if (Intent.ACTION_USER_UNLOCKED.equals(intent.getAction())) {
                 mMainHandler.post(() -> {
-                    if (!mDestroyed && !mWebViewInitialized) {
+                    if (!mWebViewInitialized) {
                         initializeWebView();
                     }
                 });

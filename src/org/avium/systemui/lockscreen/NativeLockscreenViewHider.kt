@@ -66,6 +66,8 @@ class NativeLockscreenViewHider @Inject constructor(private val context: Context
                 "date_smartspace_view_large",
                 "weather_smartspace_view",
                 "weather_smartspace_view_large",
+                "lockscreen_clock_view",
+                "lockscreen_clock_view_large",
                 "keyguard_slice_view"
             ).map { resourceName ->
                 val resourceId = context.resources.getIdentifier(resourceName, "id", "com.android.systemui")

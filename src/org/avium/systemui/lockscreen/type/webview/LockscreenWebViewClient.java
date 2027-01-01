@@ -16,7 +16,6 @@
 
 package org.avium.systemui.lockscreen.type.webview;
 
-import android.net.Uri;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
 import android.webkit.WebView;
@@ -25,14 +24,10 @@ import android.webkit.WebViewClient;
 import androidx.annotation.Nullable;
 
 import java.io.ByteArrayInputStream;
-import java.util.Collections;
 import java.util.Map;
 
 public class LockscreenWebViewClient extends WebViewClient {
-    public static final String THEME_HOST = "appassets.androidplatform.net";
-    public static final String THEME_ORIGIN = "https://" + THEME_HOST + "/";
-
-    private final Map<String, byte[]> mResourceCache;
+    private Map<String, byte[]> mResourceCache;
     private Runnable mOnPageFinishedCallback;
 
     public LockscreenWebViewClient(Map<String, byte[]> resourceCache) {
@@ -54,30 +49,19 @@ public class LockscreenWebViewClient extends WebViewClient {
     @Nullable
     @Override
     public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
-        Uri uri = request != null ? request.getUrl() : null;
-        if (uri == null) {
-            return createForbiddenResponse();
+        String url = request.getUrl().toString();
+
+        if (url.startsWith("file://")) {
+            return null;
         }
 
-        String scheme = uri.getScheme();
-        String host = uri.getHost();
-        if (!"https".equalsIgnoreCase(scheme) || !THEME_HOST.equalsIgnoreCase(host)) {
-            return createForbiddenResponse();
-        }
-
-        String path = uri.getPath();
+        String path = request.getUrl().getPath();
         if (path == null) {
-            return createForbiddenResponse();
+            return null;
         }
 
         if (path.startsWith("/")) {
             path = path.substring(1);
-        }
-        if (path.isEmpty()) {
-            path = "index.html";
-        }
-        if (path.contains("..")) {
-            return createForbiddenResponse();
         }
 
         byte[] data = mResourceCache.get(path);
@@ -86,18 +70,7 @@ public class LockscreenWebViewClient extends WebViewClient {
             return new WebResourceResponse(mimeType, "UTF-8", new ByteArrayInputStream(data));
         }
 
-        return createForbiddenResponse();
-    }
-
-    private static WebResourceResponse createForbiddenResponse() {
-        return new WebResourceResponse(
-                "text/plain",
-                "UTF-8",
-                403,
-                "Forbidden",
-                Collections.emptyMap(),
-                new ByteArrayInputStream(new byte[0])
-        );
+        return null;
     }
 
     private String getMimeType(String path) {

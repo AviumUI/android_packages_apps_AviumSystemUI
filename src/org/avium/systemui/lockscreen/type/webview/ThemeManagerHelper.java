@@ -22,7 +22,6 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.Enumeration;
-import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.zip.ZipEntry;
@@ -31,12 +30,10 @@ import java.util.zip.ZipFile;
 public class ThemeManagerHelper {
     private static final String THEME_DIR = "lockscreen_themes";
     private static final String CURRENT_THEME_LINK = "current";
-    private static final long MAX_UNCOMPRESSED_BYTES = 50L * 1024L * 1024L;
-    private static final int MAX_ZIP_ENTRIES = 500;
 
     private File mThemeBaseDir;
     private File mCurrentThemeDir;
-    private final ConcurrentHashMap<String, byte[]> mResourceCache;
+    private Map<String, byte[]> mResourceCache;
 
     public ThemeManagerHelper(File filesDir) {
         mThemeBaseDir = new File(filesDir, THEME_DIR);
@@ -60,45 +57,32 @@ public class ThemeManagerHelper {
     }
 
     public void cacheThemeResources() {
+        mResourceCache.clear();
         if (!mCurrentThemeDir.exists()) {
-            mResourceCache.clear();
             return;
         }
-        Map<String, byte[]> freshCache = new HashMap<>();
-        long[] totalBytes = new long[] {0L};
-        cacheDirectory(mCurrentThemeDir, "", freshCache, totalBytes);
-        mResourceCache.keySet().retainAll(freshCache.keySet());
-        mResourceCache.putAll(freshCache);
+        cacheDirectory(mCurrentThemeDir, "");
     }
 
-    private int cacheDirectory(File dir, String relativePath,
-            Map<String, byte[]> target, long[] totalBytes) {
+    private int cacheDirectory(File dir, String relativePath) {
         File[] files = dir.listFiles();
         if (files == null) return 0;
 
         int count = 0;
         for (File file : files) {
-            if (target.size() >= MAX_ZIP_ENTRIES) {
-                break;
-            }
             String path = relativePath.isEmpty() ? file.getName() : relativePath + "/" + file.getName();
             if (file.isDirectory()) {
-                count += cacheDirectory(file, path, target, totalBytes);
+                count += cacheDirectory(file, path);
             } else {
-                long len = file.length();
-                if (len < 0 || totalBytes[0] + len > MAX_UNCOMPRESSED_BYTES) {
-                    continue;
-                }
                 try (FileInputStream fis = new FileInputStream(file)) {
-                    byte[] data = new byte[(int) len];
+                    byte[] data = new byte[(int) file.length()];
                     int offset = 0;
                     int read;
                     while (offset < data.length
                             && (read = fis.read(data, offset, data.length - offset)) > 0) {
                         offset += read;
                     }
-                    target.put(path, data);
-                    totalBytes[0] += data.length;
+                    mResourceCache.put(path, data);
                     count++;
                 } catch (IOException e) {
                 }
@@ -149,23 +133,15 @@ public class ThemeManagerHelper {
 
             try (ZipFile zip = new ZipFile(savedZipFile)) {
                 Enumeration<? extends ZipEntry> entries = zip.entries();
-                int entryCount = 0;
-                long totalBytes = 0L;
                 while (entries.hasMoreElements()) {
-                    entryCount++;
-                    if (entryCount > MAX_ZIP_ENTRIES) {
-                        throw new IOException("Theme zip exceeds maximum entry limit");
-                    }
                     ZipEntry entry = entries.nextElement();
-                    if (entry.getSize() > MAX_UNCOMPRESSED_BYTES) {
-                        throw new IOException("Theme zip entry exceeds uncompressed size limit");
-                    }
                     String entryName = entry.getName();
                     File outFile = new File(tempThemeDir, entryName);
                     String outCanonical = outFile.getCanonicalPath();
                     if (!outCanonical.startsWith(destDirCanonical)
                             && !outCanonical.equals(tempThemeDir.getCanonicalPath())) {
-                        throw new IOException("Theme zip path traversal rejected");
+                        deleteDirectory(tempThemeDir);
+                        return false;
                     }
 
                     if (entry.isDirectory()) {
@@ -180,10 +156,6 @@ public class ThemeManagerHelper {
                             byte[] buf = new byte[4096];
                             int l;
                             while ((l = is.read(buf)) > 0) {
-                                totalBytes += l;
-                                if (totalBytes > MAX_UNCOMPRESSED_BYTES) {
-                                    throw new IOException("Theme zip exceeds uncompressed size limit");
-                                }
                                 entryFos.write(buf, 0, l);
                             }
                         }
@@ -206,7 +178,9 @@ public class ThemeManagerHelper {
             }
 
             File currentLink = new File(mThemeBaseDir, CURRENT_THEME_LINK);
-            if (currentLink.exists() || java.nio.file.Files.isSymbolicLink(currentLink.toPath())) {
+            if (java.nio.file.Files.isSymbolicLink(currentLink.toPath())) {
+                java.nio.file.Files.deleteIfExists(currentLink.toPath());
+            } else if (currentLink.exists()) {
                 deleteDirectory(currentLink);
             }
 

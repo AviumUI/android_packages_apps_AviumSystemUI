@@ -30,8 +30,6 @@ public class MusicController {
     private final MusicStateListener mListener;
     private final Handler mHandler = new Handler(Looper.getMainLooper());
     private final Runnable mProgressUpdater;
-    private volatile boolean mDestroyed = false;
-    private boolean mActive = true;
 
     public interface MusicStateListener {
         void onMetadataChanged(String title, String artist, Bitmap albumArt);
@@ -48,15 +46,6 @@ public class MusicController {
         @Override
         public void onPlaybackStateChanged(PlaybackState state) {
             updatePlaybackState();
-        }
-
-        @Override
-        public void onSessionDestroyed() {
-            mDestroyed = true;
-            stopProgressUpdater();
-            mListener.onMetadataChanged(null, null, null);
-            mListener.onPlaybackStateChanged(false);
-            mListener.onProgressChanged(0, 0);
         }
     };
 
@@ -79,7 +68,6 @@ public class MusicController {
     }
 
     private void updateMetadata() {
-        if (mDestroyed) return;
         MediaMetadata metadata = mMediaController.getMetadata();
         if (metadata != null) {
             String title = metadata.getString(MediaMetadata.METADATA_KEY_TITLE);
@@ -89,26 +77,12 @@ public class MusicController {
         }
     }
 
-    public void setActive(boolean active) {
-        if (mActive == active) return;
-        mActive = active;
-        if (!mActive || mDestroyed) {
-            stopProgressUpdater();
-        } else {
-            PlaybackState state = mMediaController.getPlaybackState();
-            if (state != null && state.getState() == PlaybackState.STATE_PLAYING) {
-                startProgressUpdater();
-            }
-        }
-    }
-
     private void updatePlaybackState() {
-        if (mDestroyed) return;
         PlaybackState state = mMediaController.getPlaybackState();
         if (state != null) {
             boolean isPlaying = state.getState() == PlaybackState.STATE_PLAYING;
             mListener.onPlaybackStateChanged(isPlaying);
-            if (isPlaying && mActive) {
+            if (isPlaying) {
                 startProgressUpdater();
             } else {
                 stopProgressUpdater();
@@ -117,7 +91,6 @@ public class MusicController {
     }
 
     private void updateProgress() {
-        if (mDestroyed || !mActive) return;
         PlaybackState state = mMediaController.getPlaybackState();
         MediaMetadata metadata = mMediaController.getMetadata();
         if (state != null && metadata != null) {
@@ -125,14 +98,10 @@ public class MusicController {
             long duration = metadata.getLong(MediaMetadata.METADATA_KEY_DURATION);
             mListener.onProgressChanged(currentPosition, duration);
         }
-        if (!mDestroyed && mActive && state != null
-                && state.getState() == PlaybackState.STATE_PLAYING) {
-            mHandler.postDelayed(mProgressUpdater, 500);
-        }
+        mHandler.postDelayed(mProgressUpdater, 500);
     }
 
     public void playPause() {
-        if (mDestroyed) return;
         PlaybackState state = mMediaController.getPlaybackState();
         if (state != null) {
             if (state.getState() == PlaybackState.STATE_PLAYING) {
@@ -144,12 +113,10 @@ public class MusicController {
     }
 
     public void nextTrack() {
-        if (mDestroyed) return;
         mMediaController.getTransportControls().skipToNext();
     }
 
     public void previousTrack() {
-        if (mDestroyed) return;
         mMediaController.getTransportControls().skipToPrevious();
     }
 
@@ -163,11 +130,7 @@ public class MusicController {
     }
 
     public void cleanup() {
-        mDestroyed = true;
+        mMediaController.unregisterCallback(mCallback);
         stopProgressUpdater();
-        try {
-            mMediaController.unregisterCallback(mCallback);
-        } catch (Exception ignored) {
-        }
     }
 }
