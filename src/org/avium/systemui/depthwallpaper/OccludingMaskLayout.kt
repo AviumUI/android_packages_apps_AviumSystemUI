@@ -65,8 +65,6 @@ constructor(context: Context, attrs: AttributeSet? = null) :
     private val viewLoc = IntArray(2)
     private var screenW = 0
     private var screenH = 0
-    private var minWallpaperScale = 1f
-    private var maxWallpaperScale = 1.1f
 
     private var mDozeAmount: Float = 0f
     private var mStatusBarStateController: StatusBarStateController? = null
@@ -78,56 +76,32 @@ constructor(context: Context, attrs: AttributeSet? = null) :
             }
         }
     }
-    private val zoomListener: (Float) -> Unit = {
-        post {
-            if (isAttachedToWindow) {
-                updateMatrix()
-                invalidate()
-            }
-        }
-    }
 
     init {
         setWillNotDraw(false)
         setLayerType(View.LAYER_TYPE_HARDWARE, null)
         updateScreenSize()
-        loadWallpaperScaleConfig()
-    }
-
-    private fun loadWallpaperScaleConfig() {
-        minWallpaperScale =
-            runCatching {
-                    resources.getFloat(com.android.internal.R.dimen.config_wallpaperMinScale)
-                }
-                .getOrDefault(1f)
-        val maxScale =
-            runCatching {
-                    resources.getFloat(com.android.internal.R.dimen.config_wallpaperMaxScale)
-                }
-                .getOrDefault(1.1f)
-        maxWallpaperScale = if (maxScale > 0f) maxScale else 1f
     }
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         Log.d(TAG, "attached enabled=${DepthWallpaperSwitch.isEnabled(context)}")
         DepthWallpaperSetup.addListener(depthFilesListener)
-        DepthWallpaperZoomState.addListener(zoomListener)
         DepthWallpaperSetup.applyIfNeeded(context)
         try {
             mStatusBarStateController = Dependency.get(StatusBarStateController::class.java)
             mStatusBarStateController?.addCallback(this)
             mDozeAmount = mStatusBarStateController?.dozeAmount ?: 0f
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to attach StatusBarStateController", e)
+            Log.e(TAG, "Failed to get StatusBarStateController", e)
         }
+        updateScreenSize()
         requestReloadMask()
     }
 
     override fun onDetachedFromWindow() {
         super.onDetachedFromWindow()
         DepthWallpaperSetup.removeListener(depthFilesListener)
-        DepthWallpaperZoomState.removeListener(zoomListener)
         mStatusBarStateController?.removeCallback(this)
         mStatusBarStateController = null
         loadGeneration++
@@ -137,14 +111,6 @@ constructor(context: Context, attrs: AttributeSet? = null) :
         lastMaskMTime = 0L
     }
 
-    override fun onConfigurationChanged(newConfig: Configuration?) {
-        super.onConfigurationChanged(newConfig)
-        updateScreenSize()
-        loadWallpaperScaleConfig()
-        updateMatrix()
-        invalidate()
-    }
-
     override fun onDozeAmountChanged(linear: Float, eased: Float) {
         mDozeAmount = eased
         invalidate()
@@ -152,6 +118,13 @@ constructor(context: Context, attrs: AttributeSet? = null) :
 
     override fun onStateChanged(newState: Int) {}
     override fun onDozingChanged(isDozing: Boolean) {}
+
+    override fun onConfigurationChanged(newConfig: Configuration?) {
+        super.onConfigurationChanged(newConfig)
+        updateScreenSize()
+        updateMatrix()
+        invalidate()
+    }
 
     private fun updateScreenSize() {
         val display = runCatching { context.display }.getOrNull()
@@ -172,21 +145,23 @@ constructor(context: Context, attrs: AttributeSet? = null) :
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
         updateMatrix()
-        invalidate()
     }
 
-    private fun loadBitmap(path: String, lastMTime: Long, hasCurrentBmp: Boolean): MaskLoadResult {
+    override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+        super.onLayout(changed, left, top, right, bottom)
+        if (changed && maskBitmap != null) {
+            updateMatrix()
+        }
+    }
+
+    private fun loadBitmap(path: String, lastMTime: Long, hasCurrent: Boolean): MaskLoadResult {
         val f = File(path)
         if (!f.exists()) {
-            return MaskLoadResult(
-                bitmap = null,
-                mtime = 0L,
-                changed = hasCurrentBmp || lastMTime != 0L,
-            )
+            return MaskLoadResult(bitmap = null, mtime = 0L, changed = hasCurrent || lastMTime != 0L)
         }
 
         val startMTime = f.lastModified()
-        if (startMTime == lastMTime && hasCurrentBmp) {
+        if (startMTime == lastMTime && hasCurrent) {
             return MaskLoadResult(bitmap = null, mtime = lastMTime, changed = false)
         }
 
@@ -221,7 +196,11 @@ constructor(context: Context, attrs: AttributeSet? = null) :
     private fun requestReloadMask() {
         if (!isAttachedToWindow) return
         if (!DepthWallpaperSwitch.isEnabled(context)) {
+            val prev = maskBitmap
             maskBitmap = null
+            if (prev != null && !prev.isRecycled) {
+                prev.recycle()
+            }
             lastMaskMTime = 0L
             invalidate()
             return
@@ -240,7 +219,11 @@ constructor(context: Context, attrs: AttributeSet? = null) :
                     return@post
                 }
                 if (result.changed) {
+                    val prev = maskBitmap
                     maskBitmap = result.bitmap
+                    if (prev != null && prev !== result.bitmap && !prev.isRecycled) {
+                        prev.recycle()
+                    }
                     lastMaskMTime = result.mtime
                     if (result.bitmap != null) {
                         DepthWallpaperSetup.applyIfNeeded(context)
@@ -265,21 +248,10 @@ constructor(context: Context, attrs: AttributeSet? = null) :
 
         val bmpW = bmp.width
         val bmpH = bmp.height
-        if (bmpW <= 0 || bmpH <= 0) return
 
         val scale = max(screenW.toFloat() / bmpW, screenH.toFloat() / bmpH)
         val dx = (screenW - bmpW * scale) * 0.5f
         val dy = (screenH - bmpH * scale) * 0.5f
-
-        // Mirror WindowManager's lockscreen wallpaper zoom (WallpaperController.zoomOutToScale +
-        // WindowState center-pivot postScale) so the foreground cutout stays locked to the
-        // rendered ImageWallpaper across idle, shade pull, and launcher zoom states.
-        val zoomOut = DepthWallpaperZoomState.zoomOut.coerceIn(0f, 1f)
-        val wallpaperScale =
-            minWallpaperScale + (maxWallpaperScale - minWallpaperScale) * (1f - zoomOut)
-        val totalCenterScale = wallpaperScale * DepthProps.maskScale()
-        val userTx = DepthProps.maskTx()
-        val userTy = DepthProps.maskTy()
 
         getLocationOnScreen(viewLoc)
         val vx = viewLoc[0].toFloat()
@@ -288,12 +260,6 @@ constructor(context: Context, attrs: AttributeSet? = null) :
         drawMatrix.reset()
         drawMatrix.postScale(scale, scale)
         drawMatrix.postTranslate(dx, dy)
-        if (totalCenterScale != 1f) {
-            drawMatrix.postScale(totalCenterScale, totalCenterScale, screenW * 0.5f, screenH * 0.5f)
-        }
-        if (userTx != 0f || userTy != 0f) {
-            drawMatrix.postTranslate(userTx, userTy)
-        }
         drawMatrix.postTranslate(-vx, -vy)
     }
 
@@ -309,17 +275,24 @@ constructor(context: Context, attrs: AttributeSet? = null) :
             return
         }
 
-        updateMatrix()
-
         // Only remove the clock pixels behind the foreground. The real wallpaper and
         // system controls already render below/above this view in the native hierarchy.
         // Repainting them here duplicates their transforms during shade/unlock animations.
-        val layer = canvas.saveLayer(0f, 0f, width.toFloat(), height.toFloat(), null)
+        // Avoid a redundant full-screen offscreen FBO when LAYER_TYPE_HARDWARE is already active.
+        val needsSaveLayer = layerType != View.LAYER_TYPE_HARDWARE
+        val layer =
+            if (needsSaveLayer) {
+                canvas.saveLayer(0f, 0f, width.toFloat(), height.toFloat(), null)
+            } else {
+                -1
+            }
         super.dispatchDraw(canvas)
         paint.alpha = ((1f - mDozeAmount) * 255).toInt().coerceIn(0, 255)
         paint.xfermode = dstOutXfermode
         canvas.drawBitmap(mask, drawMatrix, paint)
         paint.xfermode = null
-        canvas.restoreToCount(layer)
+        if (needsSaveLayer) {
+            canvas.restoreToCount(layer)
+        }
     }
 }

@@ -13,7 +13,6 @@ import android.content.IntentFilter
 import android.database.ContentObserver
 import android.hardware.display.AmbientDisplayConfiguration
 import android.os.Handler
-import android.os.HandlerExecutor
 import android.os.SystemClock
 import android.os.UserHandle
 import android.provider.Settings
@@ -28,6 +27,7 @@ import com.android.systemui.util.AlarmTimeout
 import org.avium.systemui.mistouch.MistouchInteractor
 import java.io.PrintWriter
 import java.util.Calendar
+import java.util.concurrent.Executor
 import javax.inject.Inject
 
 @SysUISingleton
@@ -63,14 +63,6 @@ class AviumAodController @Inject constructor(
     private var mistouchVisible = false
     private var dozing = false
     private var shakeWindowUntilElapsed = 0L
-    private var lastPolicyAllowed: Boolean? = null
-    private var lastShakeModeAvailable = false
-
-    private val userTrackerCallback = object : UserTracker.Callback {
-        override fun onUserChanged(newUser: Int, userContext: Context) {
-            handleSettingsChanged()
-        }
-    }
 
     private val settingsObserver = object : ContentObserver(mainHandler) {
         override fun onChange(selfChange: Boolean) {
@@ -105,6 +97,12 @@ class AviumAodController @Inject constructor(
         }
     }
 
+    private val userChangedCallback = object : UserTracker.Callback {
+        override fun onUserChanged(newUser: Int, userContext: Context) {
+            handleSettingsChanged()
+        }
+    }
+
     private val clearShakeWindowTimeout = AlarmTimeout(alarmManager, {
         clearShakeWindow()
         dispatchPolicyChanged()
@@ -125,17 +123,15 @@ class AviumAodController @Inject constructor(
             addAction(Intent.ACTION_TIME_CHANGED)
             addAction(Intent.ACTION_TIMEZONE_CHANGED)
         }
-        context.registerReceiver(timeReceiver, filter, Context.RECEIVER_EXPORTED)
-        userTracker.addCallback(userTrackerCallback, HandlerExecutor(mainHandler))
+        context.registerReceiver(timeReceiver, filter)
         statusBarStateController.addCallback(statusBarStateListener)
         batteryController.addCallback(batteryStateChangeCallback)
+        userTracker.addCallback(userChangedCallback, Executor { mainHandler.post(it) })
         MistouchInteractor.get().addListener(this)
         dozing = statusBarStateController.isDozing
         if (dozing && isShakeModeAvailable()) {
             showShakeWindow()
         }
-        lastShakeModeAvailable = isShakeModeAvailable()
-        lastPolicyAllowed = isAodAllowed(ambientDisplayConfiguration.alwaysOnEnabled(userTracker.userId))
         updateShakeSensor()
     }
 
@@ -211,18 +207,8 @@ class AviumAodController @Inject constructor(
     }
 
     private fun handlePolicyEnvironmentChanged() {
-        val shakeAvailable = isShakeModeAvailable()
-        if (!shakeAvailable) {
+        if (!isShakeModeAvailable()) {
             clearShakeWindow()
-        } else if (!lastShakeModeAvailable && dozing) {
-            showShakeWindow()
-        }
-        lastShakeModeAvailable = shakeAvailable
-
-        val baseAlwaysOn = ambientDisplayConfiguration.alwaysOnEnabled(userTracker.userId)
-        val allowed = isAodAllowed(baseAlwaysOn)
-        if (lastPolicyAllowed != allowed) {
-            lastPolicyAllowed = allowed
             dispatchPolicyChanged()
         }
     }
@@ -241,24 +227,24 @@ class AviumAodController @Inject constructor(
     }
 
     private fun readSettings() {
-        val currentUserId = userTracker.userId
+        val userId = userTracker.userId
         scheduleEnabled = Settings.Secure.getIntForUser(
             resolver,
             Settings.Secure.AVIUM_AOD_SCHEDULE_ENABLED,
             0,
-            currentUserId,
+            userId,
         ) == 1
         shakeEnabled = Settings.Secure.getIntForUser(
             resolver,
             Settings.Secure.AVIUM_AOD_SHAKE_ENABLED,
             0,
-            currentUserId,
+            userId,
         ) == 1
         startMinute = parseTime(
             Settings.Secure.getStringForUser(
                 resolver,
                 Settings.Secure.AVIUM_AOD_SCHEDULE_START_TIME,
-                currentUserId,
+                userId,
             ) ?: DEFAULT_START_TIME,
             DEFAULT_START_TIME,
         )
@@ -266,7 +252,7 @@ class AviumAodController @Inject constructor(
             Settings.Secure.getStringForUser(
                 resolver,
                 Settings.Secure.AVIUM_AOD_SCHEDULE_END_TIME,
-                currentUserId,
+                userId,
             ) ?: DEFAULT_END_TIME,
             DEFAULT_END_TIME,
         )
@@ -292,9 +278,6 @@ class AviumAodController @Inject constructor(
     }
 
     private fun dispatchPolicyChanged() {
-        val baseAlwaysOn = ambientDisplayConfiguration.alwaysOnEnabled(userTracker.userId)
-        lastPolicyAllowed = isAodAllowed(baseAlwaysOn)
-        lastShakeModeAvailable = isShakeModeAvailable()
         callbacks.toList().forEach { it.onAviumAodPolicyChanged() }
     }
 

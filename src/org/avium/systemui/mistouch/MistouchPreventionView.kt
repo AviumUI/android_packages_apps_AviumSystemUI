@@ -22,6 +22,7 @@ import android.view.MotionEvent
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import androidx.compose.ui.platform.ComposeView
+import com.android.compose.theme.PlatformTheme
 import com.android.systemui.compose.ComposeInitializer
 
 class MistouchPreventionView(context: Context) : FrameLayout(context) {
@@ -32,11 +33,18 @@ class MistouchPreventionView(context: Context) : FrameLayout(context) {
 
     private var listener: VolumeKeyCallback? = null
     private val composeView = ComposeView(context).also {
-        it.setContent { MistouchPreventionContent() }
-        addView(it, ViewGroup.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.MATCH_PARENT,
-        ))
+        it.setContent {
+            PlatformTheme(isDarkTheme = true) {
+                MistouchPreventionContent()
+            }
+        }
+        addView(
+            it,
+            ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            ),
+        )
     }
 
     override fun onAttachedToWindow() {
@@ -54,9 +62,13 @@ class MistouchPreventionView(context: Context) : FrameLayout(context) {
     override fun onTouchEvent(event: MotionEvent): Boolean = true
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        // Never swallow Power key so the user can always turn off the screen.
+        if (event.keyCode == KeyEvent.KEYCODE_POWER) {
+            return false
+        }
         if (event.keyCode == KeyEvent.KEYCODE_VOLUME_UP && event.action == KeyEvent.ACTION_UP) {
             listener?.onVolumeUpPressed()
-            listener = null
+            return true
         }
         return true
     }

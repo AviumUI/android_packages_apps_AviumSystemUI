@@ -18,9 +18,7 @@ package org.avium.systemui.depthwallpaper
 
 import android.app.WallpaperManager
 import android.content.Context
-import android.graphics.BitmapFactory
 import android.graphics.Point
-import android.graphics.Rect
 import android.hardware.display.DisplayManager
 import android.os.FileObserver
 import android.util.Log
@@ -29,7 +27,6 @@ import java.io.File
 import java.io.FileInputStream
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.Executors
-import kotlin.math.roundToInt
 
 object DepthWallpaperSetup {
     private const val TAG = "DepthWallpaperSetup"
@@ -177,15 +174,8 @@ object DepthWallpaperSetup {
                     return@execute
                 }
 
-                val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                 FileInputStream(file).use { stream ->
-                    BitmapFactory.decodeStream(stream, null, boundsOpts)
-                }
-                val cropRect =
-                    computeCenterCropRect(boundsOpts.outWidth, boundsOpts.outHeight, width, height)
-
-                FileInputStream(file).use { stream ->
-                    wm.setStream(stream, cropRect, true, WallpaperManager.FLAG_LOCK)
+                    wm.setStream(stream, null, true, WallpaperManager.FLAG_LOCK)
                 }
                 val endMTime = file.lastModified()
                 val endSize = file.length()
@@ -204,15 +194,5 @@ object DepthWallpaperSetup {
                 }
             }
         }
-    }
-
-    internal fun computeCenterCropRect(rawW: Int, rawH: Int, screenW: Int, screenH: Int): Rect? {
-        if (rawW <= 0 || rawH <= 0 || screenW <= 0 || screenH <= 0) return null
-        val scale = maxOf(screenW.toFloat() / rawW, screenH.toFloat() / rawH)
-        val cropW = (screenW / scale).roundToInt().coerceIn(1, rawW)
-        val cropH = (screenH / scale).roundToInt().coerceIn(1, rawH)
-        val left = ((rawW - cropW) / 2).coerceIn(0, rawW - cropW)
-        val top = ((rawH - cropH) / 2).coerceIn(0, rawH - cropH)
-        return Rect(left, top, left + cropW, top + cropH)
     }
 }
