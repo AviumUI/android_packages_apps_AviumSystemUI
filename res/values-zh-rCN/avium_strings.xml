@@ -128,4 +128,11 @@
 
     <!-- Firewall status bar indicator -->
     <string name="status_bar_firewall">防火墙</string>
+
+    <!-- Compose Lockscreen Compact Stacked Notifications (Plan B) -->
+    <string name="avium_lockscreen_compact_notifications_one">1 条通知</string>
+    <string name="avium_lockscreen_compact_notifications_many">%1$d 条通知</string>
+    <string name="avium_lockscreen_compact_redacted_text">通知内容已隐藏</string>
+    <string name="avium_lockscreen_compact_expand_hint">轻点或上滑展开</string>
+    <string name="avium_lockscreen_compact_collapse">收起</string>
 </resources>

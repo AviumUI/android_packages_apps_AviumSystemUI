@@ -129,4 +129,11 @@
 
     <!-- Firewall status bar indicator -->
     <string name="status_bar_firewall">Firewall</string>
+
+    <!-- Compose Lockscreen Compact Stacked Notifications (Plan B) -->
+    <string name="avium_lockscreen_compact_notifications_one">1 notification</string>
+    <string name="avium_lockscreen_compact_notifications_many">%1$d notifications</string>
+    <string name="avium_lockscreen_compact_redacted_text">Contents hidden</string>
+    <string name="avium_lockscreen_compact_expand_hint">Tap or swipe up to expand</string>
+    <string name="avium_lockscreen_compact_collapse">Collapse</string>
 </resources>
