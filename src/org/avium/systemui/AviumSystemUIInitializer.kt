@@ -13,6 +13,13 @@ import org.avium.systemui.dagger.DaggerAviumGlobalRootComponent
 import org.avium.systemui.hooks.AviumSysUIHooksBootstrap
 import org.avium.systemui.lockscreen.util.CustomLockscreenSettings
 
+/**
+ * Standalone SystemUI initializer for AviumSystemUI.
+ *
+ * Installs Avium's static SPI hook implementations before standing up the Dagger graph,
+ * initializes custom lockscreen settings, and registers the PopUpView WM Shell transition
+ * handler without requiring SystemUI-core to link avium-popupview-shell directly.
+ */
 class AviumSystemUIInitializer(
     private val appContext: Context,
 ) : SystemUIInitializer(appContext) {
@@ -22,7 +29,7 @@ class AviumSystemUIInitializer(
         AviumSysUIHooksBootstrap.install()
         super.init(fromTest)
         if (!fromTest && rootComponent.initializationChecker.initializeComponents()) {
-            val transitions = wmComponent.transitions
+            val transitions = baseWMComponent.getTransitions()
             transitions.mainExecutor.execute {
                 PopUpViewTransitionHandler(appContext, transitions).register()
             }

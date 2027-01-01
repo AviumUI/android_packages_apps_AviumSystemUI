@@ -1,8 +1,11 @@
--include ../../../frameworks/base/packages/SystemUI/proguard_common.flags
-
 -keep class org.avium.systemui.AviumSystemUIAppComponentFactory { *; }
 -keep class org.avium.systemui.AviumSystemUIInitializer { *; }
--keep class org.avium.systemui.dagger.DaggerAviumGlobalRootComponent** { *; }
+-keep,allowoptimization,allowaccessmodification class org.avium.systemui.dagger.DaggerAviumGlobalRootComponent** { !synthetic *; }
+
+# Keep AviumShade SPI provider loaded via reflection from AviumShadeHooks
+-keep class org.avium.systemui.shade.AviumShadeProviderImpl { public <init>(); }
+
+# Keep custom lockscreen WebView JS bridge
 -keep class org.avium.systemui.lockscreen.type.webview.LockscreenJsInterface { *; }
 -keepclassmembers class org.avium.systemui.lockscreen.type.webview.LockscreenJsInterface {
     @android.webkit.JavascriptInterface <methods>;

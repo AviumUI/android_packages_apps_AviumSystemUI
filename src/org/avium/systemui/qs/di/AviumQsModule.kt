@@ -5,7 +5,6 @@
 
 package org.avium.systemui.qs.di
 
-import com.android.systemui.hooks.InternetDialogExtensionHook
 import com.android.systemui.qs.QsEventLogger
 import com.android.systemui.qs.pipeline.shared.TileSpec
 import com.android.systemui.qs.shared.model.TileCategory
@@ -17,22 +16,16 @@ import dagger.Module
 import dagger.Provides
 import dagger.multibindings.IntoMap
 import dagger.multibindings.StringKey
-import org.avium.systemui.qs.AviumInternetDialogExtensionHookImpl
 import org.avium.systemui.qs.tiles.DataSwitchTile
 import org.avium.systemui.res.R
 
 @Module
-interface AviumQsModule {
-
-    @Binds
-    fun bindInternetDialogExtensionHook(
-        impl: AviumInternetDialogExtensionHookImpl
-    ): InternetDialogExtensionHook
+abstract class AviumQsModule {
 
     @Binds
     @IntoMap
     @StringKey(DataSwitchTile.TILE_SPEC)
-    fun bindDataSwitchTile(dataSwitchTile: DataSwitchTile): QSTileImpl<*>
+    abstract fun bindDataSwitchTile(dataSwitchTile: DataSwitchTile): QSTileImpl<*>
 
     companion object {
         @Provides
