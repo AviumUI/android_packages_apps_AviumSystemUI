@@ -14,6 +14,8 @@ import org.avium.systemui.keyguard.di.AviumKeyguardModule
 import org.avium.systemui.lockscreen.di.AviumLockscreenModule
 import org.avium.systemui.mistouch.di.MistouchModule
 import org.avium.systemui.qs.di.AviumQsModule
+import org.avium.systemui.shade.di.AviumShadeBridgeModule
+import org.avium.systemui.smartsidebar.SmartSidebarModule
 import org.avium.systemui.statusbar.di.AviumStatusBarModule
 
 @Module(
@@ -25,8 +27,10 @@ import org.avium.systemui.statusbar.di.AviumStatusBarModule
         AviumKeyguardModule::class,
         AviumLockscreenModule::class,
         AviumQsModule::class,
+        AviumShadeBridgeModule::class,
         AviumStatusBarModule::class,
         MistouchModule::class,
+        SmartSidebarModule::class,
     ]
 )
 abstract class AviumSystemUIModule

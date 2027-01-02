@@ -10,18 +10,17 @@ import com.android.systemui.dagger.SysUISingleton
 import com.android.systemui.hooks.IslandPolicyHook
 import javax.inject.Inject
 import kotlinx.coroutines.flow.Flow
-import org.avium.systemui.island.data.AviumIslandSettingsRepository
 
 @SysUISingleton
 class AviumIslandPolicyHookImpl
 @Inject
 constructor(
-    private val settingsRepository: AviumIslandSettingsRepository,
+    private val hostController: AviumIslandHostController,
 ) : IslandPolicyHook {
 
     override val isEffectivelyEnabled: Flow<Boolean>
-        get() = settingsRepository.isEffectivelyEnabled
+        get() = hostController.isEffectivelyEnabledFlow
 
     override fun shouldSuppressHeadsUp(sbn: StatusBarNotification): Boolean =
-        settingsRepository.shouldSuppressHeadsUp(sbn)
+        hostController.shouldSuppressHeadsUp(sbn)
 }

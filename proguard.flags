@@ -10,3 +10,7 @@
 -keepclassmembers class org.avium.systemui.lockscreen.type.webview.LockscreenJsInterface {
     @android.webkit.JavascriptInterface <methods>;
 }
+
+# Keep pure-Java plugin API contract unminified across host <-> plugin ClassLoader boundary
+-keep class org.avium.systemui.plugin.** { *; }
+-keep interface org.avium.systemui.plugin.** { *; }

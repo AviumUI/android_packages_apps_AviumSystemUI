@@ -29,8 +29,6 @@ import com.android.systemui.wallpapers.dagger.WallpaperModule;
 import dagger.Subcomponent;
 
 import org.avium.systemui.di.AviumSystemUIModule;
-import org.avium.systemui.island.dagger.AviumIslandModule;
-import org.avium.systemui.shade.dagger.AviumShadeModule;
 
 /**
  * Standalone SysUIComponent for AviumSystemUI mirroring Android 17 QPR2 ReferenceSysUIComponent
@@ -56,8 +54,6 @@ import org.avium.systemui.shade.dagger.AviumShadeModule;
             SystemUICoreStartableModule.class,
             SysUIUnfoldModule.class,
             AviumSystemUIModule.class,
-            AviumIslandModule.class,
-            AviumShadeModule.class,
             WallpaperModule.class,
         })
 public interface AviumSysUIComponent extends SysUIComponent {

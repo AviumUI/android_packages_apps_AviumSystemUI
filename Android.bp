@@ -29,8 +29,8 @@ android_library {
     manifest: "AndroidManifest.xml",
     static_libs: [
         "AviumSystemUI-res",
-        "AviumIsland",
-        "AviumShade",
+        "avium-sysui-plugin-api",
+        "smart-sidebar-api",
         "AviumBlurMotionCore",
         "AviumBlurMotionCompose",
         "AviumBlurMotionPlatform",
