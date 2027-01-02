@@ -23,12 +23,17 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.graphics.BitmapShader;
 import android.graphics.Canvas;
+import android.graphics.Color;
 import android.graphics.Matrix;
 import android.graphics.Paint;
 import android.graphics.PorterDuff;
-import android.graphics.PorterDuffXfermode;
 import android.graphics.Rect;
+import android.graphics.Shader;
+import android.system.ErrnoException;
+import android.system.Os;
+import android.system.OsConstants;
 import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.Drawable;
 import android.os.FileObserver;
@@ -51,7 +56,9 @@ import androidx.annotation.Nullable;
 import androidx.core.content.ContextCompat;
 
 import java.io.File;
+import java.io.FileDescriptor;
 import java.io.IOException;
+import java.util.Arrays;
 
 import com.android.systemui.Dependency;
 import com.android.systemui.plugins.statusbar.StatusBarStateController;
@@ -76,16 +83,23 @@ public class GlassClockManager implements StatusBarStateController.StateListener
     private static final long STATIC_WALLPAPER_SETTLE_INTERVAL_MS = 200;
     private static final long STATIC_WALLPAPER_RECHECK_INTERVAL_MS = 1000;
     private static final int STATIC_SETTLE_CAPTURES_REQUIRED = 3;
+    private static final long ZOOM_CAPTURE_DEBOUNCE_MS = 150L;
+    private static final long LIVE_WAKE_CAPTURE_DELAY_MS = 350L;
 
     private final Context mContext;
+    private float mMinWallpaperScale = 1f;
+    private float mMaxWallpaperScale = 1.1f;
     private Bitmap mBlurredWallpaperBitmap;
     private Bitmap mLiveBackdropBitmap;
     private final Rect mLiveBackdropBounds = new Rect();
     private final DigitView[] mDigitViews;
     private final int[] mDigitResources;
+    private final int[] mLastDigitIndices;
+    private float mLastZoom = Float.NaN;
     private DigitView mDotView;
     private int mDotResource;
     private boolean mUseLiveBackdrop = true;
+    private volatile boolean mIsLiveWallpaper;
     private boolean mLiveCaptureInFlight;
     private volatile boolean mDestroyed;
     private boolean mIsDozing;
@@ -105,12 +119,19 @@ public class GlassClockManager implements StatusBarStateController.StateListener
     private final Rect mLastCapturedBounds = new Rect();
     private final Rect mLastEmptyCaptureBounds = new Rect();
 
-    private boolean isLiveWallpaperActive() {
+    private boolean refreshLiveWallpaperState() {
+        boolean live;
         try {
-            return WallpaperManager.getInstance(mContext).getWallpaperInfo() != null;
+            live = WallpaperManager.getInstance(mContext).getWallpaperInfo() != null;
         } catch (Exception e) {
-            return false;
+            live = false;
         }
+        mIsLiveWallpaper = live;
+        return live;
+    }
+
+    private boolean isLiveWallpaperActive() {
+        return mIsLiveWallpaper;
     }
 
     private void resetStaticBackdropCapture() {
@@ -120,65 +141,96 @@ public class GlassClockManager implements StatusBarStateController.StateListener
         mLastEmptyCaptureBounds.setEmpty();
     }
 
+    private boolean isDisplayReadyForCapture() {
+        DigitView digitView = firstAttachedDigitView();
+        if (digitView == null) {
+            return false;
+        }
+        Display display = digitView.getDisplay();
+        if (display != null && display.getState() != Display.STATE_ON) {
+            return false;
+        }
+        if (mStatusBarStateController != null && mStatusBarStateController.getDozeAmount() > 0.01f) {
+            return false;
+        }
+        return true;
+    }
+
     private final Runnable mCaptureTick = new Runnable() {
         @Override
         public void run() {
             if (mDestroyed || !mIsOnKeyguard || mIsDozing
                     || firstAttachedDigitView() == null) return;
-            boolean liveWallpaper = isLiveWallpaperActive();
-            if (!liveWallpaper) {
-                if (mStaticCaptureSettleCount >= STATIC_SETTLE_CAPTURES_REQUIRED) {
-                    Rect currentBounds = getClockBoundsOnScreen(
-                            dpToPx(LIVE_BACKDROP_BLUR_RADIUS_DP));
-                    if (currentBounds != null && currentBounds.equals(mLastCapturedBounds)) {
-                        // Static wallpaper settled and clock bounds unchanged: no GPU readback needed.
-                        mMainHandler.postDelayed(this, STATIC_WALLPAPER_RECHECK_INTERVAL_MS);
-                        return;
-                    }
-                    mStaticCaptureSettleCount = 0;
-                } else if (mEmptyCaptureRetries >= MAX_EMPTY_CAPTURE_RETRIES) {
-                    Rect currentBounds = getClockBoundsOnScreen(
-                            dpToPx(LIVE_BACKDROP_BLUR_RADIUS_DP));
-                    if (currentBounds == null) {
-                        mMainHandler.postDelayed(this, STATIC_WALLPAPER_RECHECK_INTERVAL_MS);
-                        return;
-                    }
-                    if (mLastEmptyCaptureBounds.isEmpty()) {
-                        mLastEmptyCaptureBounds.set(currentBounds);
-                        mMainHandler.postDelayed(this, STATIC_WALLPAPER_RECHECK_INTERVAL_MS);
-                        return;
-                    }
-                    if (currentBounds.equals(mLastEmptyCaptureBounds)) {
-                        mMainHandler.postDelayed(this, STATIC_WALLPAPER_RECHECK_INTERVAL_MS);
-                        return;
-                    }
-                    mEmptyCaptureRetries = 0;
-                    mLastEmptyCaptureBounds.setEmpty();
+            if (!isLiveWallpaperActive()) {
+                // Static wallpapers render directly from mBlurredWallpaperBitmap + wallpaper zoom,
+                // avoiding wake-up black captures and SurfaceFlinger GPU readbacks.
+                if (mLiveBackdropBitmap != null) {
+                    mLiveBackdropBitmap = null;
+                    mLiveBackdropBounds.setEmpty();
+                    invalidateDigitViews();
                 }
+                return;
+            }
+            if (!isDisplayReadyForCapture()) {
+                mMainHandler.postDelayed(this, LIVE_WALLPAPER_CAPTURE_INTERVAL_MS);
+                return;
             }
             requestLiveBackdropCapture();
-            long nextDelay = liveWallpaper
-                    ? LIVE_WALLPAPER_CAPTURE_INTERVAL_MS
-                    : ((mStaticCaptureSettleCount >= STATIC_SETTLE_CAPTURES_REQUIRED
-                            || mEmptyCaptureRetries >= MAX_EMPTY_CAPTURE_RETRIES)
-                            ? STATIC_WALLPAPER_RECHECK_INTERVAL_MS
-                            : STATIC_WALLPAPER_SETTLE_INTERVAL_MS);
-            mMainHandler.postDelayed(this, nextDelay);
+            mMainHandler.postDelayed(this, LIVE_WALLPAPER_CAPTURE_INTERVAL_MS);
+        }
+    };
+
+    private final Runnable mZoomSettleRunnable = () -> {
+        if (mDestroyed || !mIsOnKeyguard || mIsDozing) {
+            return;
+        }
+        if (isLiveWallpaperActive()) {
+            resetStaticBackdropCapture();
+            scheduleCapture(0L);
+        } else {
+            invalidateDigitViews();
         }
     };
 
     private final Function1<Float, Unit> mZoomListener = zoom -> {
-        mMainHandler.post(() -> {
-            resetStaticBackdropCapture();
-            scheduleCapture();
-        });
+        if (mDestroyed || !mIsOnKeyguard || mIsDozing) {
+            return Unit.INSTANCE;
+        }
+        float value = zoom != null ? zoom : 0f;
+        if (!Float.isNaN(mLastZoom) && Math.abs(value - mLastZoom) < 0.005f) {
+            return Unit.INSTANCE;
+        }
+        mLastZoom = value;
+        if (isLiveWallpaperActive()) {
+            mMainHandler.removeCallbacks(mZoomSettleRunnable);
+            mMainHandler.postDelayed(mZoomSettleRunnable, ZOOM_CAPTURE_DEBOUNCE_MS);
+        } else {
+            mMainHandler.post(this::invalidateDigitViews);
+        }
         return Unit.INSTANCE;
     };
 
     private void scheduleCapture() {
+        scheduleCapture(0L);
+    }
+
+    private void scheduleCapture(long delayMs) {
         mMainHandler.removeCallbacks(mCaptureTick);
-        if (!mDestroyed && mIsOnKeyguard && !mIsDozing) {
-            // Never start backdrop capture from DigitView.onDraw().
+        if (mDestroyed || !mIsOnKeyguard || mIsDozing) {
+            return;
+        }
+        if (!isLiveWallpaperActive()) {
+            if (mLiveBackdropBitmap != null) {
+                mLiveBackdropBitmap = null;
+                mLiveBackdropBounds.setEmpty();
+                invalidateDigitViews();
+            }
+            return;
+        }
+        // Never start backdrop capture from DigitView.onDraw().
+        if (delayMs > 0L) {
+            mMainHandler.postDelayed(mCaptureTick, delayMs);
+        } else {
             mMainHandler.post(mCaptureTick);
         }
     }
@@ -203,11 +255,31 @@ public class GlassClockManager implements StatusBarStateController.StateListener
         this.mDigitResources = digitResources;
 
         this.mDigitViews = new DigitView[numDigits];
+        this.mLastDigitIndices = new int[numDigits];
+        Arrays.fill(this.mLastDigitIndices, -1);
         for (int i = 0; i < numDigits; i++) {
             mDigitViews[i] = new DigitView(context);
         }
 
+        loadWallpaperScaleConfig();
+        refreshLiveWallpaperState();
         initListeners();
+    }
+
+    private void loadWallpaperScaleConfig() {
+        try {
+            mMinWallpaperScale = mContext.getResources().getFloat(
+                    com.android.internal.R.dimen.config_wallpaperMinScale);
+        } catch (Exception e) {
+            mMinWallpaperScale = 1f;
+        }
+        try {
+            float maxScale = mContext.getResources().getFloat(
+                    com.android.internal.R.dimen.config_wallpaperMaxScale);
+            mMaxWallpaperScale = maxScale > 0f ? maxScale : 1f;
+        } catch (Exception e) {
+            mMaxWallpaperScale = 1.1f;
+        }
     }
 
     private void initListeners() {
@@ -233,6 +305,7 @@ public class GlassClockManager implements StatusBarStateController.StateListener
         mWallpaperReceiver = new BroadcastReceiver() {
             @Override
             public void onReceive(Context context, Intent intent) {
+                refreshLiveWallpaperState();
                 resetStaticBackdropCapture();
                 prepareWallpaper();
                 scheduleCapture();
@@ -275,18 +348,72 @@ public class GlassClockManager implements StatusBarStateController.StateListener
 
     private final Runnable mPrepareWallpaper = this::loadWallpaper;
 
+    private static int computeInSampleSize(int rawWidth, int rawHeight, int reqWidth, int reqHeight) {
+        int inSampleSize = 1;
+        if (rawWidth > reqWidth && rawHeight > reqHeight) {
+            int halfWidth = rawWidth / 2;
+            int halfHeight = rawHeight / 2;
+            while ((halfWidth / inSampleSize) >= reqWidth
+                    && (halfHeight / inSampleSize) >= reqHeight) {
+                inSampleSize *= 2;
+            }
+        }
+        return Math.max(1, inSampleSize);
+    }
+
+    @Nullable
+    private static Bitmap decodeSampledFile(String path, int reqWidth, int reqHeight) {
+        BitmapFactory.Options opts = new BitmapFactory.Options();
+        opts.inJustDecodeBounds = true;
+        BitmapFactory.decodeFile(path, opts);
+        if (opts.outWidth <= 0 || opts.outHeight <= 0) {
+            return null;
+        }
+        opts.inSampleSize = computeInSampleSize(opts.outWidth, opts.outHeight, reqWidth, reqHeight);
+        opts.inJustDecodeBounds = false;
+        opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
+        return BitmapFactory.decodeFile(path, opts);
+    }
+
+    @Nullable
+    private static Bitmap decodeSampledFileDescriptor(FileDescriptor fd, int reqWidth, int reqHeight) {
+        long startOffset;
+        try {
+            startOffset = Os.lseek(fd, 0, OsConstants.SEEK_CUR);
+        } catch (ErrnoException e) {
+            return BitmapFactory.decodeFileDescriptor(fd);
+        }
+        BitmapFactory.Options opts = new BitmapFactory.Options();
+        opts.inJustDecodeBounds = true;
+        BitmapFactory.decodeFileDescriptor(fd, null, opts);
+        try {
+            Os.lseek(fd, startOffset, OsConstants.SEEK_SET);
+        } catch (ErrnoException e) {
+            return null;
+        }
+        if (opts.outWidth <= 0 || opts.outHeight <= 0) {
+            return null;
+        }
+        opts.inSampleSize = computeInSampleSize(opts.outWidth, opts.outHeight, reqWidth, reqHeight);
+        opts.inJustDecodeBounds = false;
+        opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
+        return BitmapFactory.decodeFileDescriptor(fd, null, opts);
+    }
+
     private void loadWallpaper() {
         if (mDestroyed) return;
+        refreshLiveWallpaperState();
         WallpaperManager wallpaperManager = WallpaperManager.getInstance(mContext);
+        DisplayMetrics dm = mContext.getResources().getDisplayMetrics();
+        int reqW = Math.max(1, Math.round(dm.widthPixels * 0.25f));
+        int reqH = Math.max(1, Math.round(dm.heightPixels * 0.25f));
         Bitmap wallpaperBitmap = null;
         boolean ownsWallpaperBitmap = false;
         try {
             if (DepthWallpaperSwitch.INSTANCE.isEnabled(mContext)) {
                 File file = new File(CUSTOM_WALLPAPER_PATH);
                 if (file.exists() && file.canRead()) {
-                    BitmapFactory.Options options = new BitmapFactory.Options();
-                    options.inPreferredConfig = Bitmap.Config.ARGB_8888;
-                    wallpaperBitmap = BitmapFactory.decodeFile(file.getAbsolutePath(), options);
+                    wallpaperBitmap = decodeSampledFile(file.getAbsolutePath(), reqW, reqH);
                     if (wallpaperBitmap != null) {
                         ownsWallpaperBitmap = true;
                         Log.d(TAG, "Loaded custom depth wallpaper for glass clock.");
@@ -299,7 +426,7 @@ public class GlassClockManager implements StatusBarStateController.StateListener
         if (wallpaperBitmap == null) {
             try (ParcelFileDescriptor pfd = wallpaperManager.getWallpaperFile(WallpaperManager.FLAG_LOCK)) {
                 if (pfd != null) {
-                    wallpaperBitmap = BitmapFactory.decodeFileDescriptor(pfd.getFileDescriptor());
+                    wallpaperBitmap = decodeSampledFileDescriptor(pfd.getFileDescriptor(), reqW, reqH);
                     if (wallpaperBitmap != null) {
                         ownsWallpaperBitmap = true;
                     }
@@ -312,7 +439,7 @@ public class GlassClockManager implements StatusBarStateController.StateListener
         if (wallpaperBitmap == null) {
             try (ParcelFileDescriptor pfd = wallpaperManager.getWallpaperFile(WallpaperManager.FLAG_SYSTEM)) {
                 if (pfd != null) {
-                    wallpaperBitmap = BitmapFactory.decodeFileDescriptor(pfd.getFileDescriptor());
+                    wallpaperBitmap = decodeSampledFileDescriptor(pfd.getFileDescriptor(), reqW, reqH);
                     if (wallpaperBitmap != null) {
                         ownsWallpaperBitmap = true;
                     }
@@ -394,15 +521,13 @@ public class GlassClockManager implements StatusBarStateController.StateListener
     public void updateTime(String timeString) {
         if (timeString == null || timeString.length() != 4 || mDigitViews.length != 4) return;
 
-        int h1 = Character.getNumericValue(timeString.charAt(0));
-        int h2 = Character.getNumericValue(timeString.charAt(1));
-        int m1 = Character.getNumericValue(timeString.charAt(2));
-        int m2 = Character.getNumericValue(timeString.charAt(3));
-
-        mDigitViews[0].setDigitDrawable(ContextCompat.getDrawable(mContext, mDigitResources[h1]));
-        mDigitViews[1].setDigitDrawable(ContextCompat.getDrawable(mContext, mDigitResources[h2]));
-        mDigitViews[2].setDigitDrawable(ContextCompat.getDrawable(mContext, mDigitResources[m1]));
-        mDigitViews[3].setDigitDrawable(ContextCompat.getDrawable(mContext, mDigitResources[m2]));
+        for (int i = 0; i < 4; i++) {
+            int digit = Character.getNumericValue(timeString.charAt(i));
+            if (digit < 0 || digit >= mDigitResources.length) continue;
+            if (mLastDigitIndices[i] == digit) continue;
+            mLastDigitIndices[i] = digit;
+            mDigitViews[i].setDigitDrawable(ContextCompat.getDrawable(mContext, mDigitResources[digit]));
+        }
     }
 
     public void cleanup() {
@@ -688,18 +813,32 @@ public class GlassClockManager implements StatusBarStateController.StateListener
         }
         int stepX = Math.max(1, w / 8);
         int stepY = Math.max(1, h / 8);
+        long lumaSum = 0;
+        int samples = 0;
+        int visiblePixels = 0;
         for (int y = stepY / 2; y < h; y += stepY) {
             for (int x = stepX / 2; x < w; x += stepX) {
                 int pixel = bitmap.getPixel(x, y);
+                int alpha = (pixel >>> 24) & 0xff;
+                if (alpha < 16) {
+                    samples++;
+                    continue;
+                }
                 int r = (pixel >>> 16) & 0xff;
                 int g = (pixel >>> 8) & 0xff;
                 int b = pixel & 0xff;
-                if (r > 2 || g > 2 || b > 2) {
-                    return true;
+                int luma = (r * 77 + g * 150 + b * 29) >> 8;
+                lumaSum += luma;
+                samples++;
+                if (luma >= 16) {
+                    visiblePixels++;
                 }
             }
         }
-        return false;
+        if (samples == 0) {
+            return false;
+        }
+        return (lumaSum / samples) >= 10 || visiblePixels >= 6;
     }
 
     @Override
@@ -752,9 +891,10 @@ public class GlassClockManager implements StatusBarStateController.StateListener
         mLastLiveCaptureUptime = 0L;
         if (!isDozing) {
             resetStaticBackdropCapture();
+            scheduleCapture(LIVE_WAKE_CAPTURE_DELAY_MS);
+        } else {
+            scheduleCapture(0L);
         }
-
-        scheduleCapture();
         invalidateDigitViews();
     }
 
@@ -769,9 +909,17 @@ public class GlassClockManager implements StatusBarStateController.StateListener
 
         try {
             float scaleFactor = Math.min(1f, 5.0f / Math.max(1f, radius));
-            int newWidth = Math.max(1, (int) (input.getWidth() * scaleFactor));
-            int newHeight = Math.max(1, (int) (input.getHeight() * scaleFactor));
-            Bitmap smallBitmap = Bitmap.createScaledBitmap(input, newWidth, newHeight, true);
+            DisplayMetrics dm = mContext.getResources().getDisplayMetrics();
+            float targetMinW = Math.max(1f, dm.widthPixels * scaleFactor);
+            float targetMinH = Math.max(1f, dm.heightPixels * scaleFactor);
+            int inW = Math.max(1, input.getWidth());
+            int inH = Math.max(1, input.getHeight());
+            float downScale = Math.min(1f, Math.max(targetMinW / inW, targetMinH / inH));
+            int newWidth = Math.max(1, Math.round(inW * downScale));
+            int newHeight = Math.max(1, Math.round(inH * downScale));
+            Bitmap smallBitmap = (newWidth == inW && newHeight == inH)
+                    ? input
+                    : Bitmap.createScaledBitmap(input, newWidth, newHeight, true);
             Bitmap blurred = BlurUtils.stackBlur(smallBitmap, 20);
             if (smallBitmap != input && smallBitmap != blurred && !smallBitmap.isRecycled()) {
                 smallBitmap.recycle();
@@ -785,17 +933,21 @@ public class GlassClockManager implements StatusBarStateController.StateListener
     public class DigitView extends View {
         private Drawable mDigitDrawable;
         private final Paint mPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Paint mXfermodePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint mFallbackPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Matrix mDrawMatrix = new Matrix();
         private final int[] mLocation = new int[2];
 
         private Bitmap mMaskBitmap;
         private Canvas mMaskCanvas;
+        private Bitmap mCachedShaderBitmap;
+        private BitmapShader mCachedShader;
 
         public DigitView(Context context) {
             super(context);
-            mXfermodePaint.setXfermode(new PorterDuffXfermode(PorterDuff.Mode.DST_IN));
+            mPaint.setColor(Color.WHITE);
             mPaint.setFilterBitmap(true);
+            mFallbackPaint.setColor(Color.WHITE);
+            mFallbackPaint.setFilterBitmap(true);
         }
 
         public void setDigitDrawable(@Nullable Drawable digitDrawable) {
@@ -804,12 +956,22 @@ public class GlassClockManager implements StatusBarStateController.StateListener
             invalidate();
         }
 
+        private void ensureMaskBitmap(int w, int h) {
+            if (w <= 0 || h <= 0) {
+                return;
+            }
+            if (mMaskBitmap == null || mMaskBitmap.isRecycled()
+                    || mMaskBitmap.getWidth() != w || mMaskBitmap.getHeight() != h) {
+                mMaskBitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ALPHA_8);
+                mMaskCanvas = new Canvas(mMaskBitmap);
+            }
+        }
+
         @Override
         protected void onSizeChanged(int w, int h, int oldw, int oldh) {
             super.onSizeChanged(w, h, oldw, oldh);
             if (w > 0 && h > 0) {
-                mMaskBitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
-                mMaskCanvas = new Canvas(mMaskBitmap);
+                ensureMaskBitmap(w, h);
                 updateMask();
                 resetStaticBackdropCapture();
                 scheduleCapture();
@@ -829,8 +991,7 @@ public class GlassClockManager implements StatusBarStateController.StateListener
         protected void onAttachedToWindow() {
             super.onAttachedToWindow();
             if (mMaskBitmap == null && getWidth() > 0 && getHeight() > 0) {
-                mMaskBitmap = Bitmap.createBitmap(getWidth(), getHeight(), Bitmap.Config.ARGB_8888);
-                mMaskCanvas = new Canvas(mMaskBitmap);
+                ensureMaskBitmap(getWidth(), getHeight());
                 updateMask();
             }
             scheduleCapture();
@@ -841,6 +1002,9 @@ public class GlassClockManager implements StatusBarStateController.StateListener
             super.onDetachedFromWindow();
             mMaskCanvas = null;
             mMaskBitmap = null;
+            mCachedShader = null;
+            mCachedShaderBitmap = null;
+            mPaint.setShader(null);
         }
 
         private void updateMask() {
@@ -851,10 +1015,21 @@ public class GlassClockManager implements StatusBarStateController.StateListener
             }
         }
 
+        private void drawMaskedBitmap(Canvas canvas, Bitmap source, Matrix matrix) {
+            if (mCachedShaderBitmap != source || mCachedShader == null) {
+                mCachedShaderBitmap = source;
+                mCachedShader = new BitmapShader(
+                        source, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP);
+            }
+            mCachedShader.setLocalMatrix(matrix);
+            mPaint.setShader(mCachedShader);
+            canvas.drawBitmap(mMaskBitmap, 0, 0, mPaint);
+        }
+
         @Override
         protected void onDraw(Canvas canvas) {
             super.onDraw(canvas);
-            if (mDigitDrawable == null || mMaskBitmap == null) {
+            if (mDigitDrawable == null || mMaskBitmap == null || mMaskBitmap.isRecycled()) {
                 return;
             }
 
@@ -862,7 +1037,7 @@ public class GlassClockManager implements StatusBarStateController.StateListener
                 drawFallbackDigit(canvas);
                 return;
             }
-            if (mUseLiveBackdrop && drawLiveBackdrop(canvas)) {
+            if (mUseLiveBackdrop && isLiveWallpaperActive() && drawLiveBackdrop(canvas)) {
                 return;
             }
 
@@ -888,28 +1063,27 @@ public class GlassClockManager implements StatusBarStateController.StateListener
             int vx = mLocation[0];
             int vy = mLocation[1];
 
+            float zoomOut = Math.max(0f, Math.min(1f, DepthWallpaperZoomState.INSTANCE.getZoomOut()));
+            float wallpaperScale =
+                    mMinWallpaperScale + (mMaxWallpaperScale - mMinWallpaperScale) * (1f - zoomOut);
+
             mDrawMatrix.reset();
             mDrawMatrix.postScale(scale, scale);
             mDrawMatrix.postTranslate(dx, dy);
+            if (wallpaperScale != 1f) {
+                mDrawMatrix.postScale(wallpaperScale, wallpaperScale,
+                        screenW * 0.5f, screenH * 0.5f);
+            }
             mDrawMatrix.postTranslate(-vx, -vy);
 
-            int saveCount = canvas.saveLayer(0, 0, getWidth(), getHeight(), null);
-            canvas.drawBitmap(wallpaper, mDrawMatrix, mPaint);
-            canvas.drawBitmap(mMaskBitmap, 0, 0, mXfermodePaint);
-
-            canvas.restoreToCount(saveCount);
+            drawMaskedBitmap(canvas, wallpaper, mDrawMatrix);
         }
 
         private void drawFallbackDigit(Canvas canvas) {
-            mPaint.setColor(android.graphics.Color.WHITE);
-            int saveCount = canvas.saveLayer(0, 0, getWidth(), getHeight(), null);
-            canvas.drawRect(0, 0, getWidth(), getHeight(), mPaint);
-            canvas.drawBitmap(mMaskBitmap, 0, 0, mXfermodePaint);
-            canvas.restoreToCount(saveCount);
+            canvas.drawBitmap(mMaskBitmap, 0, 0, mFallbackPaint);
         }
 
         private boolean drawLiveBackdrop(Canvas canvas) {
-
             Bitmap backdrop = mLiveBackdropBitmap;
             if (backdrop == null || backdrop.isRecycled() || mLiveBackdropBounds.isEmpty()) {
                 return false;
@@ -925,10 +1099,7 @@ public class GlassClockManager implements StatusBarStateController.StateListener
             mDrawMatrix.postTranslate(mLiveBackdropBounds.left - mLocation[0],
                     mLiveBackdropBounds.top - mLocation[1]);
 
-            int saveCount = canvas.saveLayer(0, 0, getWidth(), getHeight(), null);
-            canvas.drawBitmap(backdrop, mDrawMatrix, mPaint);
-            canvas.drawBitmap(mMaskBitmap, 0, 0, mXfermodePaint);
-            canvas.restoreToCount(saveCount);
+            drawMaskedBitmap(canvas, backdrop, mDrawMatrix);
             return true;
         }
     }

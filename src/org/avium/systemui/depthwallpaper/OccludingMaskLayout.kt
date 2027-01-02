@@ -27,6 +27,7 @@ import android.view.View
 import android.widget.FrameLayout
 import com.android.systemui.Dependency
 import com.android.systemui.plugins.statusbar.StatusBarStateController
+import com.android.systemui.statusbar.StatusBarState
 import java.io.File
 import java.io.FileInputStream
 import java.util.concurrent.Executors
@@ -69,6 +70,8 @@ constructor(context: Context, attrs: AttributeSet? = null) :
     private var maxWallpaperScale = 1.1f
 
     private var mDozeAmount: Float = 0f
+    private var mStatusBarState: Int = StatusBarState.KEYGUARD
+    private var wasMaskActive: Boolean = false
     private var mStatusBarStateController: StatusBarStateController? = null
     private val depthFilesListener: () -> Unit = {
         post {
@@ -80,8 +83,7 @@ constructor(context: Context, attrs: AttributeSet? = null) :
     }
     private val zoomListener: (Float) -> Unit = {
         post {
-            val mask = maskBitmap
-            if (isAttachedToWindow && mask != null && !mask.isRecycled && DepthWallpaperSwitch.isEnabled(context)) {
+            if (isOccludingMaskActive()) {
                 updateMatrix()
                 invalidate()
             }
@@ -90,9 +92,30 @@ constructor(context: Context, attrs: AttributeSet? = null) :
 
     init {
         setWillNotDraw(false)
-        setLayerType(View.LAYER_TYPE_HARDWARE, null)
         updateScreenSize()
         loadWallpaperScaleConfig()
+    }
+
+    private fun isOccludingMaskActive(): Boolean {
+        val mask = maskBitmap
+        return isAttachedToWindow &&
+            DepthWallpaperSwitch.isEnabled(context) &&
+            mask != null &&
+            !mask.isRecycled &&
+            mStatusBarState == StatusBarState.KEYGUARD &&
+            mDozeAmount < 1f
+    }
+
+    private fun updateHardwareLayerState() {
+        val active = isOccludingMaskActive()
+        val desired = if (active) View.LAYER_TYPE_HARDWARE else View.LAYER_TYPE_NONE
+        if (layerType != desired) {
+            setLayerType(desired, null)
+        }
+        if (active != wasMaskActive) {
+            wasMaskActive = active
+            invalidate()
+        }
     }
 
     private fun loadWallpaperScaleConfig() {
@@ -119,9 +142,11 @@ constructor(context: Context, attrs: AttributeSet? = null) :
             mStatusBarStateController = Dependency.get(StatusBarStateController::class.java)
             mStatusBarStateController?.addCallback(this)
             mDozeAmount = mStatusBarStateController?.dozeAmount ?: 0f
+            mStatusBarState = mStatusBarStateController?.state ?: StatusBarState.KEYGUARD
         } catch (e: Exception) {
             Log.e(TAG, "Failed to attach StatusBarStateController", e)
         }
+        updateHardwareLayerState()
         requestReloadMask()
     }
 
@@ -136,23 +161,40 @@ constructor(context: Context, attrs: AttributeSet? = null) :
         pendingLoad = null
         maskBitmap = null
         lastMaskMTime = 0L
+        wasMaskActive = false
+        if (layerType != View.LAYER_TYPE_NONE) {
+            setLayerType(View.LAYER_TYPE_NONE, null)
+        }
     }
 
     override fun onConfigurationChanged(newConfig: Configuration?) {
         super.onConfigurationChanged(newConfig)
         updateScreenSize()
         loadWallpaperScaleConfig()
-        updateMatrix()
-        invalidate()
+        if (isOccludingMaskActive()) {
+            updateMatrix()
+            invalidate()
+        }
     }
 
     override fun onDozeAmountChanged(linear: Float, eased: Float) {
+        if (mDozeAmount == eased) return
         mDozeAmount = eased
-        invalidate()
+        updateHardwareLayerState()
+        if (isOccludingMaskActive()) {
+            invalidate()
+        }
     }
 
-    override fun onStateChanged(newState: Int) {}
-    override fun onDozingChanged(isDozing: Boolean) {}
+    override fun onStateChanged(newState: Int) {
+        if (mStatusBarState == newState) return
+        mStatusBarState = newState
+        updateHardwareLayerState()
+    }
+
+    override fun onDozingChanged(isDozing: Boolean) {
+        updateHardwareLayerState()
+    }
 
     private fun updateScreenSize() {
         val display = runCatching { context.display }.getOrNull()
@@ -172,8 +214,10 @@ constructor(context: Context, attrs: AttributeSet? = null) :
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
-        updateMatrix()
-        invalidate()
+        if (isOccludingMaskActive()) {
+            updateMatrix()
+            invalidate()
+        }
     }
 
     private fun loadBitmap(path: String, lastMTime: Long, hasCurrentBmp: Boolean): MaskLoadResult {
@@ -195,12 +239,21 @@ constructor(context: Context, attrs: AttributeSet? = null) :
             FileInputStream(f).use { fis ->
                 val decoded = BitmapFactory.decodeStream(fis)
                 if (decoded != null) {
-                    val finalBmp = if (decoded.config == Bitmap.Config.ARGB_8888) {
+                    // DST_OUT only reads alpha; ALPHA_8 cuts RAM and GPU texture bandwidth by 4x.
+                    val finalBmp = if (decoded.config == Bitmap.Config.ALPHA_8) {
                         decoded
                     } else {
-                        val copy = decoded.copy(Bitmap.Config.ARGB_8888, false)
-                        decoded.recycle()
-                        copy
+                        val alpha = decoded.extractAlpha()
+                        if (alpha != null) {
+                            decoded.recycle()
+                            alpha
+                        } else if (decoded.config == Bitmap.Config.ARGB_8888) {
+                            decoded
+                        } else {
+                            val copy = decoded.copy(Bitmap.Config.ARGB_8888, false)
+                            decoded.recycle()
+                            copy
+                        }
                     }
                     val endMTime = f.lastModified()
                     if (endMTime != startMTime) {
@@ -224,7 +277,7 @@ constructor(context: Context, attrs: AttributeSet? = null) :
         if (!DepthWallpaperSwitch.isEnabled(context)) {
             maskBitmap = null
             lastMaskMTime = 0L
-            invalidate()
+            updateHardwareLayerState()
             return
         }
         val generation = ++loadGeneration
@@ -247,10 +300,11 @@ constructor(context: Context, attrs: AttributeSet? = null) :
                         DepthWallpaperSetup.applyIfNeeded(context)
                     }
                 }
-                if (maskBitmap != null) {
+                updateHardwareLayerState()
+                if (isOccludingMaskActive()) {
                     updateMatrix()
+                    invalidate()
                 }
-                invalidate()
             }
         }
     }
@@ -299,13 +353,12 @@ constructor(context: Context, attrs: AttributeSet? = null) :
     }
 
     override fun dispatchDraw(canvas: Canvas) {
-        if (!DepthWallpaperSwitch.isEnabled(context) || mDozeAmount >= 1f) {
+        if (!isOccludingMaskActive()) {
             super.dispatchDraw(canvas)
             return
         }
 
-        val mask = maskBitmap
-        if (mask == null || mask.isRecycled) {
+        val mask = maskBitmap ?: run {
             super.dispatchDraw(canvas)
             return
         }
