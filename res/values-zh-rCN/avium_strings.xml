@@ -123,4 +123,6 @@
     <string name="usb_use_MIDI">MIDI</string>
     <string name="usb_use">将 USB 用于</string>
 
+    <!-- Smart Sidebar -->
+    <string name="smart_sidebar_split_unsupported">当前场景不支持分屏</string>
 </resources>

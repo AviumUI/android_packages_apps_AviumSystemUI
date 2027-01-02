@@ -38,8 +38,9 @@ import android.os.SystemClock;
 import android.os.SystemProperties;
 import android.os.UserHandle;
 import android.util.Log;
+import android.view.Display;
+import android.widget.Toast;
 
-import com.android.internal.logging.InstanceId;
 import com.android.systemui.CoreStartable;
 import com.android.systemui.dagger.SysUISingleton;
 import com.android.systemui.dump.DumpManager;
@@ -54,6 +55,7 @@ import org.avium.smartsidebar.SmartSidebarContract;
 import java.io.PrintWriter;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArraySet;
 import java.util.concurrent.ExecutorService;
@@ -199,7 +201,8 @@ public class SmartSidebarManager implements CoreStartable {
             final int activityType = taskInfo.getActivityType();
             final int userId = taskInfo.userId;
             mMainHandler.post(() -> {
-                if (windowingMode == WindowConfiguration.WINDOWING_MODE_FULLSCREEN
+                if ((windowingMode == WindowConfiguration.WINDOWING_MODE_FULLSCREEN
+                        || windowingMode == WindowConfiguration.WINDOWING_MODE_MULTI_WINDOW)
                         && activityType == WindowConfiguration.ACTIVITY_TYPE_STANDARD) {
                     mTopTaskId = taskId;
                     mTopTaskUserId = userId;
@@ -288,6 +291,7 @@ public class SmartSidebarManager implements CoreStartable {
         mLastSidebarMasterEnabled = isEnabled();
         SystemProperties.addChangeCallback(mSystemPropertiesCallback);
         registerTaskStackListener();
+        hasSplittableTopTask();
         registerReceivers();
         if (isEnabled()) {
             mMainHandler.post(this::ensureBound);
@@ -472,15 +476,26 @@ public class SmartSidebarManager implements CoreStartable {
             reportError(SmartSidebarContract.ERROR_SPLIT_UNSUPPORTED, "no SplitScreen");
             return;
         }
-        if (mTopTaskId == ActivityTaskManager.INVALID_TASK_ID) {
-            reportError(SmartSidebarContract.ERROR_SPLIT_UNSUPPORTED, "no fullscreen task");
+        if (!hasSplittableTopTask()) {
+            reportError(SmartSidebarContract.ERROR_SPLIT_UNSUPPORTED, "no splittable task");
+            Toast.makeText(
+                    mContext,
+                    org.avium.systemui.res.R.string.smart_sidebar_split_unsupported,
+                    Toast.LENGTH_SHORT).show();
             return;
         }
 
-        final int userId = requestedUserId >= 0 ? requestedUserId : mTopTaskUserId;
-        final int position = side == SmartSidebarContract.SPLIT_SIDE_LEFT
+        final int userId = requestedUserId >= 0
+                ? requestedUserId
+                : (mTopTaskId != ActivityTaskManager.INVALID_TASK_ID
+                        ? mTopTaskUserId : currentUserId());
+        final boolean isLeft = side == SmartSidebarContract.SPLIT_SIDE_LEFT;
+        final int position = isLeft
                 ? SplitScreenConstants.SPLIT_POSITION_TOP_OR_LEFT
                 : SplitScreenConstants.SPLIT_POSITION_BOTTOM_OR_RIGHT;
+        final int splitIndex = isLeft
+                ? SplitScreenConstants.SPLIT_INDEX_0
+                : SplitScreenConstants.SPLIT_INDEX_1;
         final Intent intent = new Intent(Intent.ACTION_MAIN)
                 .addCategory(Intent.CATEGORY_LAUNCHER)
                 .setComponent(component)
@@ -490,23 +505,67 @@ public class SmartSidebarManager implements CoreStartable {
                     mContext, component.hashCode(), intent,
                     PendingIntent.FLAG_MUTABLE | PendingIntent.FLAG_UPDATE_CURRENT,
                     null, UserHandle.of(userId));
+            final ActivityOptions options = ActivityOptions.makeBasic();
+            options.setPendingIntentBackgroundActivityStartMode(
+                    ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOW_ALWAYS);
+            options.setDisallowEnterPictureInPictureWhileLaunching(true);
             if (DEBUG) {
                 Log.d(TAG, "requestSplit: " + component + " side=" + side
                         + " task=" + mTopTaskId + " user=" + userId);
             }
-            mSplitScreen.get().startIntentAndTask(
+            mSplitScreen.get().startIntent(
                     pendingIntent,
                     userId,
-                    ActivityOptions.makeBasic().toBundle(),
-                    mTopTaskId,
-                    null,
+                    null /* fillInIntent */,
                     position,
-                    SplitScreenConstants.SNAP_TO_2_50_50,
-                    null,
-                    InstanceId.fakeInstanceId(0));
+                    options.toBundle(),
+                    splitIndex);
         } catch (Exception e) {
             Log.e(TAG, "Unable to start split", e);
             reportError(SmartSidebarContract.ERROR_SPLIT_FAILED, String.valueOf(e));
+        }
+    }
+
+    private boolean hasSplittableTopTask() {
+        try {
+            final List<ActivityManager.RunningTaskInfo> tasks =
+                    ActivityTaskManager.getService().getTasks(
+                            8, false /* filterOnlyVisibleRecents */,
+                            false /* keepIntentExtra */, Display.DEFAULT_DISPLAY);
+            if (tasks != null) {
+                for (int i = 0; i < tasks.size(); i++) {
+                    final ActivityManager.RunningTaskInfo task = tasks.get(i);
+                    if (task == null || !task.isVisible) {
+                        continue;
+                    }
+                    final int windowingMode = task.getWindowingMode();
+                    if (windowingMode == WindowConfiguration.WINDOWING_MODE_MINI_WINDOW_EXT
+                            || windowingMode == WindowConfiguration.WINDOWING_MODE_PINNED_WINDOW_EXT
+                            || windowingMode == WindowConfiguration.WINDOWING_MODE_FREEFORM
+                            || windowingMode == WindowConfiguration.WINDOWING_MODE_PINNED) {
+                        continue;
+                    }
+                    final int activityType = task.getActivityType();
+                    if (activityType == WindowConfiguration.ACTIVITY_TYPE_HOME
+                            || activityType == WindowConfiguration.ACTIVITY_TYPE_RECENTS) {
+                        mTopTaskId = ActivityTaskManager.INVALID_TASK_ID;
+                        return false;
+                    }
+                    if (activityType == WindowConfiguration.ACTIVITY_TYPE_STANDARD
+                            && (windowingMode == WindowConfiguration.WINDOWING_MODE_FULLSCREEN
+                                    || windowingMode
+                                            == WindowConfiguration.WINDOWING_MODE_MULTI_WINDOW)) {
+                        mTopTaskId = task.taskId;
+                        mTopTaskUserId = task.userId;
+                        return true;
+                    }
+                }
+            }
+            mTopTaskId = ActivityTaskManager.INVALID_TASK_ID;
+            return false;
+        } catch (RemoteException e) {
+            Log.w(TAG, "Unable to query running tasks for split", e);
+            return mTopTaskId != ActivityTaskManager.INVALID_TASK_ID;
         }
     }
 
