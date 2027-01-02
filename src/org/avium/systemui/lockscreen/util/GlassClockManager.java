@@ -26,9 +26,11 @@ import android.graphics.BitmapFactory;
 import android.graphics.BitmapShader;
 import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.ColorFilter;
 import android.graphics.Matrix;
 import android.graphics.Paint;
 import android.graphics.PorterDuff;
+import android.graphics.PorterDuffColorFilter;
 import android.graphics.Rect;
 import android.graphics.Shader;
 import android.system.ErrnoException;
@@ -85,6 +87,7 @@ public class GlassClockManager implements StatusBarStateController.StateListener
     private static final int STATIC_SETTLE_CAPTURES_REQUIRED = 3;
     private static final long ZOOM_CAPTURE_DEBOUNCE_MS = 150L;
     private static final long LIVE_WAKE_CAPTURE_DELAY_MS = 350L;
+    private static final float DOZE_OPAQUE_THRESHOLD = 0.999f;
 
     private final Context mContext;
     private float mMinWallpaperScale = 1f;
@@ -103,7 +106,10 @@ public class GlassClockManager implements StatusBarStateController.StateListener
     private boolean mLiveCaptureInFlight;
     private volatile boolean mDestroyed;
     private boolean mIsDozing;
+    private volatile float mDozeAmount;
     private boolean mIsOnKeyguard;
+    private int mCachedDozeFilterAlpha = -1;
+    private PorterDuffColorFilter mCachedDozeColorFilter;
     private int mCaptureGeneration;
     private long mLastLiveCaptureUptime;
 
@@ -193,7 +199,7 @@ public class GlassClockManager implements StatusBarStateController.StateListener
     };
 
     private final Function1<Float, Unit> mZoomListener = zoom -> {
-        if (mDestroyed || !mIsOnKeyguard || mIsDozing) {
+        if (mDestroyed || !mIsOnKeyguard || mDozeAmount >= DOZE_OPAQUE_THRESHOLD) {
             return Unit.INSTANCE;
         }
         float value = zoom != null ? zoom : 0f;
@@ -202,8 +208,10 @@ public class GlassClockManager implements StatusBarStateController.StateListener
         }
         mLastZoom = value;
         if (isLiveWallpaperActive()) {
-            mMainHandler.removeCallbacks(mZoomSettleRunnable);
-            mMainHandler.postDelayed(mZoomSettleRunnable, ZOOM_CAPTURE_DEBOUNCE_MS);
+            if (!mIsDozing) {
+                mMainHandler.removeCallbacks(mZoomSettleRunnable);
+                mMainHandler.postDelayed(mZoomSettleRunnable, ZOOM_CAPTURE_DEBOUNCE_MS);
+            }
         } else {
             mMainHandler.post(this::invalidateDigitViews);
         }
@@ -318,8 +326,8 @@ public class GlassClockManager implements StatusBarStateController.StateListener
         try {
             mStatusBarStateController = Dependency.get(StatusBarStateController.class);
             mStatusBarStateController.addCallback(this);
-            mIsDozing = mStatusBarStateController.isDozing()
-                    || mStatusBarStateController.getDozeAmount() > 0.01f;
+            mDozeAmount = clampUnit(mStatusBarStateController.getDozeAmount());
+            mIsDozing = mStatusBarStateController.isDozing() || mDozeAmount > 0.01f;
             mIsOnKeyguard = mStatusBarStateController.getState() == StatusBarState.KEYGUARD;
         } catch (Throwable t) {
             Log.w(TAG, "Failed to register doze listener", t);
@@ -559,6 +567,8 @@ public class GlassClockManager implements StatusBarStateController.StateListener
         // Do not recycle bitmaps that may still be referenced by a RenderNode.
         mBlurredWallpaperBitmap = null;
         mLiveBackdropBitmap = null;
+        mCachedDozeColorFilter = null;
+        mCachedDozeFilterAlpha = -1;
 
         mMainHandler.removeCallbacksAndMessages(null);
     }
@@ -841,9 +851,38 @@ public class GlassClockManager implements StatusBarStateController.StateListener
         return (lumaSum / samples) >= 10 || visiblePixels >= 6;
     }
 
+    private static float clampUnit(float value) {
+        if (Float.isNaN(value) || value <= 0f) {
+            return 0f;
+        }
+        return Math.min(1f, value);
+    }
+
+    @Nullable
+    private ColorFilter getDozeBlendColorFilter(float dozeAmount) {
+        int alpha = Math.round(clampUnit(dozeAmount) * 255f);
+        if (alpha <= 0) {
+            return null;
+        }
+        if (alpha != mCachedDozeFilterAlpha || mCachedDozeColorFilter == null) {
+            mCachedDozeFilterAlpha = alpha;
+            mCachedDozeColorFilter = new PorterDuffColorFilter(
+                    Color.argb(alpha, 255, 255, 255), PorterDuff.Mode.SRC_ATOP);
+        }
+        return mCachedDozeColorFilter;
+    }
+
     @Override
     public void onDozeAmountChanged(float linear, float eased) {
-        handleDozeChanged(eased > 0.01f || (mStatusBarStateController != null
+        float clamped = clampUnit(eased);
+        boolean amountChanged = Math.abs(clamped - mDozeAmount) > 0.001f
+                || (clamped == 0f && mDozeAmount != 0f)
+                || (clamped == 1f && mDozeAmount != 1f);
+        if (amountChanged) {
+            mDozeAmount = clamped;
+            invalidateDigitViews();
+        }
+        handleDozeChanged(clamped > 0.01f || (mStatusBarStateController != null
                 && mStatusBarStateController.isDozing()));
     }
 
@@ -861,8 +900,7 @@ public class GlassClockManager implements StatusBarStateController.StateListener
 
     @Override
     public void onDozingChanged(boolean isDozing) {
-        handleDozeChanged(isDozing || (mStatusBarStateController != null
-                && mStatusBarStateController.getDozeAmount() > 0.01f));
+        handleDozeChanged(isDozing || mDozeAmount > 0.01f);
     }
 
     private void handleKeyguardChanged(boolean isOnKeyguard) {
@@ -1005,6 +1043,7 @@ public class GlassClockManager implements StatusBarStateController.StateListener
             mCachedShader = null;
             mCachedShaderBitmap = null;
             mPaint.setShader(null);
+            mPaint.setColorFilter(null);
         }
 
         private void updateMask() {
@@ -1015,7 +1054,8 @@ public class GlassClockManager implements StatusBarStateController.StateListener
             }
         }
 
-        private void drawMaskedBitmap(Canvas canvas, Bitmap source, Matrix matrix) {
+        private void drawMaskedBitmap(Canvas canvas, Bitmap source, Matrix matrix,
+                @Nullable ColorFilter colorFilter) {
             if (mCachedShaderBitmap != source || mCachedShader == null) {
                 mCachedShaderBitmap = source;
                 mCachedShader = new BitmapShader(
@@ -1023,6 +1063,7 @@ public class GlassClockManager implements StatusBarStateController.StateListener
             }
             mCachedShader.setLocalMatrix(matrix);
             mPaint.setShader(mCachedShader);
+            mPaint.setColorFilter(colorFilter);
             canvas.drawBitmap(mMaskBitmap, 0, 0, mPaint);
         }
 
@@ -1033,11 +1074,15 @@ public class GlassClockManager implements StatusBarStateController.StateListener
                 return;
             }
 
-            if (mIsDozing) {
+            float dozeAmount = mDozeAmount;
+            if (dozeAmount >= DOZE_OPAQUE_THRESHOLD) {
                 drawFallbackDigit(canvas);
                 return;
             }
-            if (mUseLiveBackdrop && isLiveWallpaperActive() && drawLiveBackdrop(canvas)) {
+
+            ColorFilter dozeFilter = getDozeBlendColorFilter(dozeAmount);
+            if (mUseLiveBackdrop && isLiveWallpaperActive()
+                    && drawLiveBackdrop(canvas, dozeFilter)) {
                 return;
             }
 
@@ -1076,14 +1121,14 @@ public class GlassClockManager implements StatusBarStateController.StateListener
             }
             mDrawMatrix.postTranslate(-vx, -vy);
 
-            drawMaskedBitmap(canvas, wallpaper, mDrawMatrix);
+            drawMaskedBitmap(canvas, wallpaper, mDrawMatrix, dozeFilter);
         }
 
         private void drawFallbackDigit(Canvas canvas) {
             canvas.drawBitmap(mMaskBitmap, 0, 0, mFallbackPaint);
         }
 
-        private boolean drawLiveBackdrop(Canvas canvas) {
+        private boolean drawLiveBackdrop(Canvas canvas, @Nullable ColorFilter colorFilter) {
             Bitmap backdrop = mLiveBackdropBitmap;
             if (backdrop == null || backdrop.isRecycled() || mLiveBackdropBounds.isEmpty()) {
                 return false;
@@ -1099,7 +1144,7 @@ public class GlassClockManager implements StatusBarStateController.StateListener
             mDrawMatrix.postTranslate(mLiveBackdropBounds.left - mLocation[0],
                     mLiveBackdropBounds.top - mLocation[1]);
 
-            drawMaskedBitmap(canvas, backdrop, mDrawMatrix);
+            drawMaskedBitmap(canvas, backdrop, mDrawMatrix, colorFilter);
             return true;
         }
     }
